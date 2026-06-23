@@ -8,7 +8,7 @@ Loads memory from (most general first, most specific last):
 
 Within any memory file, a line beginning with ``@path`` imports another file's
 contents in place (relative to the importing file), recursively, with a depth
-limit and cycle guard — like Claude Code's ``@`` imports.
+limit and cycle guard.
 """
 
 from __future__ import annotations

@@ -13,7 +13,7 @@ A *skill* is a folder under the skills directory containing a ``SKILL.md`` file.
 
 Only the name + description of each skill are injected into the system prompt
 (so the model knows what exists). The full body is pulled in on demand when the
-model calls the ``load_skill`` tool — mirroring how Claude Code skills work.
+model calls the ``load_skill`` tool — progressive disclosure of instructions.
 """
 
 from __future__ import annotations

@@ -17,7 +17,7 @@ from .mentions import build_turn_content
 
 console = Console()
 
-BANNER = """[bold]Loca[/bold] — local Claude-Code-like agent (v{ver})
+BANNER = """[bold]Loca[/bold] — local AI coding agent (v{ver})
 Default model: [cyan]{model}[/cyan]   Endpoint: [dim]{url}[/dim]
 Permission: [yellow]{mode}[/yellow]   Routing: [yellow]{routing}[/yellow]   Effort: [yellow]{effort}[/yellow]   Tiers: [cyan]{tiers}[/cyan]
 Plan mode: [yellow]{plan}[/yellow]   Workspace: [dim]{ws}[/dim]
@@ -63,7 +63,7 @@ You can also just ask in plain English, e.g. "use the small model" or
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="loca", description="Local Claude-Code-like agent.")
+    p = argparse.ArgumentParser(prog="loca", description="Local AI coding agent.")
     p.add_argument("--version", action="version", version=f"loca {__version__}")
     p.add_argument("--init", action="store_true", help="Write a starter loca.toml and exit.")
     p.add_argument("--model", help="Model id to use (overrides config).")

@@ -1,4 +1,4 @@
-"""Shell / CLI execution tool — the heart of "acts like Claude Code"."""
+"""Shell / CLI execution tool — how Loca runs commands on your machine."""
 
 from __future__ import annotations
 

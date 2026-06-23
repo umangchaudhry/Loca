@@ -1,9 +1,9 @@
 # Loca — a local AI coding agent for your Mac
 
 Loca is a coding assistant that runs **entirely on your own Mac**. It reads and edits
-your files, runs commands, searches the web, and works through multi-step tasks — like
-Claude Code, but powered by an open model running locally. No cloud account, no API
-keys, nothing sent off your machine.
+your files, runs commands, searches the web, and works through multi-step tasks — all
+powered by an open model running on your own hardware. No cloud account, no API keys,
+nothing sent off your machine.
 
 Download a model once, then run `loca` in any project.
 

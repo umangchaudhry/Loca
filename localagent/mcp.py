@@ -2,9 +2,9 @@
 
 Launches configured MCP servers as subprocesses, performs the JSON-RPC
 handshake, lists their tools, and exposes each as a Loca tool named
-``mcp__<server>__<tool>``. This is the same extensibility model Claude Code
-uses — point Loca at a filesystem/GitHub/Puppeteer/etc. MCP server and its
-tools appear in the agent's toolbox.
+``mcp__<server>__<tool>``. MCP is an open, standard extensibility model — point
+Loca at a filesystem/GitHub/Puppeteer/etc. MCP server and its tools appear in the
+agent's toolbox.
 
 Configure in loca.toml::
 

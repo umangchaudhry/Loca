@@ -1,4 +1,4 @@
-"""Loca: a local, Claude-Code-like agentic CLI.
+"""Loca: a local, open-source agentic coding CLI.
 
 Loca connects to a model served locally by LM Studio (or any OpenAI-compatible
 endpoint) and gives it agentic capabilities: shell/CLI execution, file editing,

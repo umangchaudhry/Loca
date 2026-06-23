@@ -228,8 +228,8 @@ class Agent:
 
         # Skills / commands / named-agents load from a GLOBAL layer (~/.loca/...,
         # applies in every workspace) and a PROJECT layer (workspace-relative);
-        # project entries override global ones by name — like Claude Code's
-        # ~/.claude + ./.claude split. Project memory is handled in memory.py.
+        # project entries override global ones by name (a global layer under
+        # ~/.loca plus a per-project layer). Project memory is handled in memory.py.
         loca_home = Path.home() / ".loca"
 
         def _layers(rel: str, global_sub: str) -> list[Path]:
