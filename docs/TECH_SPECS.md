@@ -1,0 +1,290 @@
+# Loca — Technical Specifications
+
+How Loca works under the hood, for people who want to understand or extend it. It's a
+small, deliberately readable Python codebase (~3,800 lines) — you can read every file.
+
+For day-to-day usage see the [README](../README.md); for findings and contributor notes
+see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+---
+
+## The big picture
+
+Loca is a tool-calling loop around a local model:
+
+1. Loca sends the conversation + a set of tool definitions to the model.
+2. If the model replies with tool calls, Loca runs each one (after permission checks) and
+   appends the results to the conversation.
+3. Repeat until the model returns a plain answer, or a per-turn step budget is reached.
+
+The model runs locally via **llama.cpp's `llama-server`**, which Loca starts and supervises
+itself. Everything else — permissions, model selection, memory, sub-agents — is a layer
+around that loop.
+
+```
+loca (CLI/REPL)
+  → Agent (session + shared services)
+     → AgentRunner (the loop)  ⇄  ModelRegistry → llama-server → .gguf model
+        → ToolRegistry (run_shell, read/write/edit, web, sub-agents, …)
+        → PermissionManager (gates every risky tool)
+```
+
+---
+
+## Architecture / module map
+
+```
+localagent/
+  cli.py          argparse + REPL + slash commands + --pull/--models/--setup-llama
+  agent.py        AgentRunner (the loop, incl. tool-call recovery) + Agent (session)
+  llm.py          LLMClient (streaming + per-tier sampling) + ModelRegistry
+  localmodels.py  discover .gguf in the models folder + per-family sampling profiles
+  download.py     `loca --pull`: fetch curated models from Hugging Face
+  provision.py    `loca --setup-llama`: download a prebuilt llama-server (no Homebrew)
+  servers.py      start/stop/supervise llama-server processes
+  toolcalls.py    recover tool calls a model emitted as text (Qwen/Hermes/Mistral)
+  routing.py      pick a model tier per task (effort + manual/auto)
+  config.py       layered config + auto-discovery of tiers from local models
+  permissions.py  mode gating + allow/deny/ask rules + workspace sandbox + plan mode
+  prompts.py      system + sub-agent prompt construction
+  memory.py       hierarchical + @import memory (AGENTS.md: global + project)
+  skills.py       skill discovery (global + project layers)
+  commands.py     user-defined /slash commands (global + project)
+  agentdefs.py    named sub-agent definitions (global + project)
+  mcp.py          MCP stdio client + tool/resource/prompt proxying
+  hooks.py        lifecycle shell hooks
+  session.py      save/resume conversations
+  mentions.py     @file / @image expansion
+  background.py   background process manager
+  reasoning.py    strip/stream <think> reasoning blocks
+  tools/          file, search, shell, web, agents, background, notebook, skills tools
+```
+
+---
+
+## The model system
+
+This is the part most specific to "runs well, fully local."
+
+### The models folder is the source of truth
+
+`localmodels.discover()` scans `models_dir` (default `~/.loca/models`) for `*.gguf` files.
+Sharded models (`name-00001-of-00003.gguf`) are grouped — only the first shard is listed and
+handed to `llama-server`, which loads the rest. Each discovered model carries its size and a
+sampling profile.
+
+### Auto-tiers
+
+When you haven't defined tiers in config (`config.py`), Loca builds them from the folder:
+
+- **1 model** → a single `default` tier.
+- **2+ models** → a `small` tier (the smallest file — fast/cheap, used by the auto-router)
+  and a `large` tier (the biggest — the default the main agent uses). Other files stay
+  loadable on demand via `/model`.
+
+Explicit `[models.*]` config always wins over auto-discovery.
+
+### Managed llama-server
+
+`servers.py` launches one `llama-server` per active tier, lazily (on first use) and stops it
+on exit. The launch command is:
+
+```
+llama-server -m <model.gguf> --host 127.0.0.1 --port <auto> --jinja -ngl 99 -c 32768
+```
+
+- **`--jinja`** is required for OpenAI-style tool calling — without it the server rejects any
+  request that includes tools.
+- **`-ngl 99`** offloads all layers to the Apple GPU (Metal) — essential for usable speed on
+  a 30B model.
+- **`-c 32768`** sets a 32k context window (override per tier with `ctx`).
+
+The binary is resolved in this order: an explicit `llama_server_bin` path → `PATH` (e.g.
+Homebrew) → `~/.loca/bin/llama-server` (downloaded by `loca --setup-llama`). `--mmproj` is
+added for vision models; extra flags via `llama_server_args` / a tier's `server_args` are
+appended last (and win, since llama.cpp takes the last value).
+
+### Sampling profiles
+
+Different model families need very different sampling, and the wrong settings noticeably hurt
+quality. `localmodels.py` matches the model's filename to a profile, applied automatically
+(`llm.ModelRegistry._sampling_for`). `top_p` is sent as a standard parameter; `top_k`,
+`min_p`, and `repeat_penalty` go through the OpenAI client's `extra_body`.
+
+| Family | temperature | top_p | top_k | repeat_penalty |
+|---|---|---|---|---|
+| gpt-oss (Harmony) | 1.0 | 1.0 | – | **disabled (1.0)** |
+| Qwen3 / Qwen3-Coder / Qwen2.5 | 0.7 | 0.8 | 20 | 1.05 |
+| Mistral / Devstral / Codestral | 0.15 | 1.0 | – | 1.0 |
+| GLM | 0.6 | 0.95 | – | 1.0 |
+| Llama | 0.6 | 0.9 | – | 1.0 |
+| (unknown local model) | 0.3 | 0.95 | 40 | 1.1 |
+
+Override any of these per tier in `loca.toml` (`temperature`, `top_p`, `top_k`, `min_p`,
+`repeat_penalty`).
+
+### Tool-call recovery
+
+Small local models occasionally emit a tool call as plain *text* rather than as a structured
+call (e.g. Qwen3-Coder sometimes drops the `<tool_call>` wrapper, which the server can't
+parse). `toolcalls.recover_tool_calls()` detects the common text formats — Qwen/Hermes XML
+(`<function=…><parameter=…>`), Hermes JSON, and Mistral `[TOOL_CALLS]` — and reconstructs the
+call so the agent loop keeps working. The agent loop calls it whenever a response has no
+structured tool calls but its text looks like one. (See [DEVELOPMENT.md](DEVELOPMENT.md) for
+why this matters.)
+
+---
+
+## Apple Silicon memory math
+
+macOS lets the GPU use roughly **75% of unified memory** by default; raise it with
+`sudo sysctl iogpu.wired_limit_mb=<MB>`. Your budget is: model weights + ~2.7 GB compute
+buffers + KV cache (grows with context length) + room for the OS.
+
+| Memory | ~GPU budget | Comfortable model + context |
+|---|---|---|
+| 16 GB | ~12 GB | gpt-oss-20b at short context (tight) |
+| 24 GB | ~18 GB | gpt-oss-20b comfortably; Qwen3-Coder-30B Q4 is tight |
+| 32 GB | ~24 GB | Qwen3-Coder-30B Q4 (~18 GB) + headroom |
+| 48 GB | ~36 GB | Qwen3-Coder-30B Q6 (~25 GB), or both tiers loaded |
+| 128 GB | ~96 GB | gpt-oss-120b (~63 GB) |
+
+Why these models: they're small-active **MoE** models (gpt-oss-20b is 21B with 3.6B active;
+Qwen3-Coder-30B is 30B with 3.3B active), so they're fast for their size, and they have
+reliable llama.cpp tool-calling — the single most important property for an agent.
+
+---
+
+## Permissions
+
+Two layers, evaluated for every risky tool call (`permissions.py`):
+
+1. **Mode** — `ask` (approve each shell command / file write), `allowlist` (auto-run
+   allowlisted binaries that contain no shell metacharacters; ask for the rest), or `auto`
+   (run everything).
+2. **Rules** — fine-grained `allow` / `deny` / `ask` patterns of the form `Tool(glob)` that
+   override the mode. Precedence is **deny > ask > allow**. `Tool` may be a tool name, an
+   alias (`Bash`/`Shell`→run_shell, `Write`, `Edit`, `Read`), or `*`.
+
+Plus a **workspace sandbox**: file operations outside the workspace prompt for confirmation
+unless an explicit allow rule permits them. File writes/edits print a colorized diff first.
+In a non-interactive run (`loca -p`) there's no TTY to prompt on, so gated actions
+auto-deny — pass `--mode allowlist`/`auto` for unattended use.
+
+**Plan mode** is enforced here, not just by prompt text: `write_file`/`edit_file`/etc. are
+blocked and only read-only shell commands run, until the model calls `present_plan` and you
+approve.
+
+---
+
+## Routing & effort
+
+- **Routing** (`routing.py`): `manual` always uses the default tier; `auto` classifies each
+  task — a cheap heuristic catches obvious trivial/complex cases, and anything ambiguous gets
+  a one-line classification from the cheap "router" model, which picks a tier.
+- **Effort** (`low|medium|high|max`): scales the per-turn tool-call budget and biases tier
+  choice (low → cheap/fast, high/max → powerful/thorough), and injects guidance into the
+  system prompt. At `medium` it defers tier choice to the router.
+
+A turn containing an image is routed to `vision_tier` if one is configured.
+
+---
+
+## Memory, skills, commands, agents — global + project
+
+Loca keeps a **global** layer (applies everywhere) and a **project** layer (the workspace);
+project overrides global by name.
+
+| What | Global | Project |
+|---|---|---|
+| Memory / rules | `~/.loca/AGENTS.md` | `AGENTS.md` in the workspace **and every ancestor dir** |
+| Settings | `~/.config/loca/config.toml` | `./loca.toml` |
+| Skills | `~/.loca/skills/<name>/SKILL.md` | `<workspace>/skills/<name>/SKILL.md` |
+| Slash commands | `~/.loca/commands/*.md` | `<workspace>/.loca/commands/*.md` |
+| Named sub-agents | `~/.loca/agents/*.md` | `<workspace>/.loca/agents/*.md` |
+| Models, sessions | `~/.loca/models`, `~/.loca/sessions` | (shared) |
+
+**Memory** (`memory.py`) is loaded into the system prompt every session: the global file,
+then each ancestor directory's `AGENTS.md` from `/` down to the workspace (so a nested
+project's notes override its parent's). A line `@path/to/file.md` inside any memory file
+imports that file in place (recursive, depth-limited, cycle-guarded).
+
+**Skills** use progressive disclosure: only each skill's name + description sit in the system
+prompt; the full `SKILL.md` body is pulled in on demand when the model calls `load_skill`.
+
+---
+
+## Context management
+
+Each request sends a trailing window of recent messages (`context_messages`, default 40),
+never orphaning a tool result. When the conversation grows past `max_context_chars` (default
+~48k), Loca **summarizes** the older turns into a compact note via the cheap tier instead of
+dropping them, keeping the thread. `/compact` forces it; `/context` reports usage. Local
+reasoning models' `<think>…</think>` blocks are shown (dimmed) while streaming but kept out of
+the stored conversation.
+
+---
+
+## Sub-agents
+
+The model can call `spawn_agent` to delegate a self-contained subtask to a fresh agent (clean
+context, same tools, returns a summary) or `spawn_agents` to run several **in parallel**.
+Sub-agents can't prompt you, share your permission settings, and nest up to
+`max_subagent_depth`. Named agents (`.loca/agents/*.md`) can pin a tier and restrict the tool
+set (enforced).
+
+---
+
+## MCP & hooks
+
+- **MCP** (`mcp.py`): connect external [Model Context Protocol](https://modelcontextprotocol.io)
+  servers over stdio; their tools appear as `mcp__<server>__<tool>`, plus resources (via
+  tools) and prompts (as slash commands).
+- **Hooks** (`hooks.py`): run shell commands at `SessionStart`, `UserPromptSubmit`,
+  `PreToolUse`, `PostToolUse`, `Stop`. A non-zero `PreToolUse` exit blocks the tool;
+  `PostToolUse` output is appended to the result (e.g. a formatter); `UserPromptSubmit`
+  output is injected as context.
+
+---
+
+## Configuration reference
+
+Resolution order (highest first): environment variables (`LOCA_*`, `OPENAI_*`) →
+`./loca.toml` → `~/.config/loca/config.toml` → built-in defaults. Run `loca --init` for an
+annotated starter.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `models_dir` | `~/.loca/models` | Folder scanned for `.gguf` files |
+| `base_url` / `model` / `api_key` | LM Studio defaults | Remote OpenAI-compatible endpoint (alternative to local files) |
+| `temperature` / `max_tokens` | 0.2 / 4096 | Generation defaults (per-family sampling overrides for local gguf) |
+| `permission_mode` | `ask` | `ask` / `allowlist` / `auto` |
+| `allow_rules` / `deny_rules` / `ask_rules` | – | Fine-grained `Tool(glob)` rules |
+| `restrict_to_workspace` | `true` | Prompt for file access outside the workspace |
+| `effort` | `medium` | `low` / `medium` / `high` / `max` |
+| `plan_mode` | `false` | Start read-only |
+| `stream` | `true` | Stream tokens |
+| `routing_mode` / `default_tier` / `router_tier` / `vision_tier` | manual / – | Tier selection |
+| `max_steps` / `subagent_max_steps` | 25 / 15 | Tool-call budget per turn |
+| `max_subagent_depth` / `max_parallel_agents` | 2 / 4 | Sub-agent limits |
+| `shell_timeout` / `max_output_chars` | 120 / 16000 | Shell + output limits |
+| `llama_server_bin` / `llama_server_args` | `llama-server` / – | Managed-server binary + extra flags |
+| `[models.<tier>]` | – | Explicit tier: `gguf` or `model`+`base_url`, `ctx`, `mmproj`, sampling, `description` |
+| `[[hooks]]` / `[mcp_servers.*]` | – | Lifecycle hooks and MCP servers |
+
+### Using a remote endpoint instead of local files
+
+Leave `models_dir` empty (or with no `.gguf` files) and set `base_url`/`model` to any
+OpenAI-compatible server — LM Studio (`http://localhost:1234/v1`), Ollama
+(`http://localhost:11434/v1`), vLLM, etc. Everything else works the same.
+
+---
+
+## CLI reference
+
+```
+loca [--workspace DIR] [--mode ask|allowlist|auto] [--effort low|medium|high|max]
+     [--plan] [--no-stream] [--route manual|auto] [--tier NAME] [--model ID]
+     [--base-url URL] [--resume NAME] [-p "one-shot prompt"]
+     [--models] [--models-dir DIR] [--pull [NAME]] [--setup-llama] [--init] [--version]
+```
