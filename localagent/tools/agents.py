@@ -92,16 +92,31 @@ def _present_plan(args: dict[str, Any], ctx: ToolContext) -> str:
             "Plan presented (non-interactive session). Not auto-executing — the user "
             "will review. Stop here."
         )
-    answer = Prompt.ask(
-        "  Approve this plan and start executing?", choices=["y", "n"], default="y"
-    ).lower()
-    if answer == "y":
+    from .. import repl  # arrow-key menu; suspend the Esc listener while it runs
+
+    options = [
+        "Yes — implement this plan",
+        "No — let me give feedback to revise it",
+        "No — keep planning",
+    ]
+    with repl.suspend_interrupt():
+        choice = repl.select(ctx.console, "Approve this plan?", options)
+    if choice == 0:
         if core is not None:
             core.set_plan_mode(False)
-        return "User APPROVED the plan. Plan mode is now OFF — implement the plan now."
+        ctx.console.print("[green]→ implementing[/green]")
+        return "User APPROVED the plan. Plan mode is now OFF — implement the plan now, step by step."
+    if choice == 1:
+        with repl.suspend_interrupt():
+            feedback = Prompt.ask("  Feedback").strip()
+        if feedback:
+            return (
+                "User wants changes before approving. Stay in plan mode, revise the plan "
+                f"accordingly, and present it again with present_plan. Feedback:\n{feedback}"
+            )
     return (
-        "User did NOT approve. Stay in plan mode, incorporate any feedback, and "
-        "present a revised plan."
+        "User did NOT approve. Stay in plan mode (do not change settings or call set_model). "
+        "Ask what they want different, then present a revised plan."
     )
 
 

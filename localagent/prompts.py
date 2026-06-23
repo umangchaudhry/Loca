@@ -15,8 +15,10 @@ PLAN MODE IS ACTIVE — you are READ-ONLY.
 shell commands (only read-only inspection runs).
 - Investigate the task with read-only tools (and sub-agents if helpful), then \
 produce a concise, step-by-step implementation plan.
-- When the plan is ready, call the present_plan tool with it and STOP. The user \
-will approve before any changes are made. Do not try to implement anything yet.
+- When the plan is ready, call the present_plan tool ONCE with it and STOP. The \
+user approves before any changes are made. Do not try to implement anything yet.
+- Only the user can leave plan mode (by approving your plan). Do NOT call set_model \
+or any other tool to change modes, and do not re-present the plan repeatedly.
 """
 
 BASE_PROMPT = """\

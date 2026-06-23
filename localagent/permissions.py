@@ -173,7 +173,11 @@ class PermissionManager:
                 "--mode allowlist or --mode auto to permit actions non-interactively.[/red]"
             )
             return False
-        with self.io_lock:
+        from . import repl  # local import avoids a load-time cycle
+
+        # suspend_interrupt() restores normal terminal input so this prompt can be
+        # answered (the Esc-interrupt listener otherwise owns stdin during a turn).
+        with repl.suspend_interrupt(), self.io_lock:
             self.console.print(f"\n[yellow]{message}[/yellow]")
             choices = ["y", "n"]
             if command is not None:

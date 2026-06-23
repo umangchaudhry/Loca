@@ -74,9 +74,8 @@ class LlamaServerManager:
                 raise RuntimeError(f"gguf for tier '{tier}' not found: {gguf}")
             port = spec.port or _free_port()
             cmd = self.build_command(spec, port)
-            self.console.print(
-                f"[dim]starting llama-server for '{tier}' (loading {gguf.name})…[/dim]"
-            )
+            # Quiet by design: the model load happens while the "✻ Thinking…" spinner
+            # is up, so we don't print startup/ready noise here.
             try:
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except FileNotFoundError:
@@ -88,7 +87,6 @@ class LlamaServerManager:
             base_url = f"http://127.0.0.1:{port}/v1"
             self._wait_ready(port, proc, tier)
             self._servers[tier] = _Server(proc=proc, base_url=base_url, port=port)
-            self.console.print(f"[dim]llama-server for '{tier}' ready on :{port}[/dim]")
             return base_url
 
     def _wait_ready(self, port: int, proc: subprocess.Popen, tier: str) -> None:

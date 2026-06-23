@@ -54,8 +54,9 @@ def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
 
 
 _PLAN_BLOCK = (
-    "Blocked: plan mode is read-only — no file changes allowed yet. "
-    "Finish investigating, then call present_plan and wait for approval."
+    "Blocked: plan mode is read-only — no file changes allowed yet. Do NOT try to leave "
+    "plan mode with other tools (e.g. set_model); only the user can, by approving your "
+    "plan. Finish investigating, call present_plan ONCE, and wait for approval."
 )
 
 

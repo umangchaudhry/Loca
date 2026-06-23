@@ -112,12 +112,26 @@ class AgentRunner:
 
         for _ in range(max_steps):
             client = self.core.models.client(self.tier)
+            # "Thinking…" spinner for the main agent, cleared on the first streamed
+            # token (or when the call returns tool calls) — makes "thinking" visible
+            # and distinct from "doing" (the → tool activity lines).
+            spinner = console.status("[dim]✻ Thinking…[/dim]", spinner="dots") if not self._is_sub else None
+            if spinner is not None:
+                spinner.start()
+            _stopped = {"v": False}
+
+            def _stop_spinner() -> None:
+                if spinner is not None and not _stopped["v"]:
+                    _stopped["v"] = True
+                    spinner.stop()
+
             on_text = None
             rf: ReasoningFilter | None = None
             if streaming:
                 rf = ReasoningFilter()
 
                 def on_text(delta: str, _rf: ReasoningFilter = rf) -> None:
+                    _stop_spinner()  # first token → drop the spinner, show output
                     for text, is_reason in _rf.feed(delta):
                         if is_reason:
                             if show_reasoning:
@@ -126,12 +140,15 @@ class AgentRunner:
                             console.print(text, end="", markup=False, highlight=False)
 
             window = self._window()
-            message = client.chat(
-                window,
-                tools=self.core.registry.schemas(self.allowed_tools),
-                stream=streaming,
-                on_text=on_text,
-            )
+            try:
+                message = client.chat(
+                    window,
+                    tools=self.core.registry.schemas(self.allowed_tools),
+                    stream=streaming,
+                    on_text=on_text,
+                )
+            finally:
+                _stop_spinner()  # also stops on tool-only responses and on interrupt
             self.core.record_usage(window, message.content)
             if streaming and rf is not None:
                 for text, is_reason in rf.flush():

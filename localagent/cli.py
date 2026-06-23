@@ -9,7 +9,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.panel import Panel
 
-from . import __version__, download, session as sessions
+from . import __version__, download, repl, session as sessions
 from .agent import Agent
 from .config import VALID_EFFORT, VALID_MODES, VALID_ROUTING, load_config, write_starter_config
 from .localmodels import discover, resolve_models_dir
@@ -17,11 +17,10 @@ from .mentions import build_turn_content
 
 console = Console()
 
-BANNER = """[bold]Loca[/bold] — local AI coding agent (v{ver})
-Default model: [cyan]{model}[/cyan]   Endpoint: [dim]{url}[/dim]
-Permission: [yellow]{mode}[/yellow]   Routing: [yellow]{routing}[/yellow]   Effort: [yellow]{effort}[/yellow]   Tiers: [cyan]{tiers}[/cyan]
-Plan mode: [yellow]{plan}[/yellow]   Workspace: [dim]{ws}[/dim]
-Type your request, or /help for commands. Ctrl-D or /exit to quit."""
+BANNER = """[bold]Loca[/bold] [dim]v{ver}[/dim] — local AI coding agent
+Model: [cyan]{model}[/cyan]
+Workspace: [dim]{ws}[/dim]
+Type a request, or [bold]/[/bold] for commands. [dim]Shift+Tab cycles mode · Esc interrupts · Ctrl-C quits.[/dim]"""
 
 HELP = """\
 [bold]Commands[/bold]
@@ -274,21 +273,20 @@ def _mcp_prompt_args(manager, name: str, arg: str) -> dict:
 
 
 def _interactive(agent: Agent) -> None:
-    try:
-        from prompt_toolkit import PromptSession
-        from prompt_toolkit.history import InMemoryHistory
+    session = repl.build_session(agent, console)
 
-        session: PromptSession = PromptSession(history=InMemoryHistory())
-        read = lambda: session.prompt("\n› ")  # noqa: E731
-    except Exception:
-        read = lambda: input("\n› ")  # noqa: E731
+    def read() -> str:
+        return session.prompt("\n› ") if session is not None else input("\n› ")
 
     while True:
         try:
             line = read()
-        except (EOFError, KeyboardInterrupt):
+        except KeyboardInterrupt:  # Ctrl-C quits
             console.print("\n[dim]Bye.[/dim]")
             return
+        except EOFError:  # Ctrl-D no longer quits
+            console.print("[dim](Ctrl-C or /exit to quit)[/dim]")
+            continue
         if not line.strip():
             continue
         if line.strip().startswith("/"):
@@ -300,10 +298,12 @@ def _interactive(agent: Agent) -> None:
             content, attached = build_turn_content(line, agent.workspace)
             if attached:
                 console.print(f"[dim](attached: {', '.join(attached)})[/dim]")
-            agent.run_turn(content)
+            # Run the turn so Esc interrupts it and Ctrl-C quits.
+            repl.run_turn_interruptible(lambda: agent.run_turn(content), console)
             console.print(f"[dim]· {agent.status_line()}[/dim]")
-        except KeyboardInterrupt:
-            console.print("\n[yellow]Interrupted.[/yellow]")
+        except (repl.ReplExit, KeyboardInterrupt):  # Ctrl-C during a turn quits
+            console.print("\n[dim]Bye.[/dim]")
+            return
         except Exception as exc:
             console.print(f"[red]Error: {type(exc).__name__}: {exc}[/red]")
 
@@ -409,21 +409,10 @@ def main(argv: list[str] | None = None) -> int:
 
         console.print(
             Panel(
-                BANNER.format(
-                    ver=__version__,
-                    model=model,
-                    url=config.base_url,
-                    mode=config.permission_mode,
-                    routing=config.routing_mode,
-                    effort=config.effort,
-                    plan="ON" if agent.plan_mode else "OFF",
-                    tiers=", ".join(agent.models.tiers()),
-                    ws=agent.workspace,
-                ),
+                BANNER.format(ver=__version__, model=model, ws=agent.workspace),
                 border_style="cyan",
             )
         )
-        console.print(_local_models_text(config))
         _interactive(agent)
         return 0
     finally:
