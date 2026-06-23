@@ -328,13 +328,8 @@ class Agent:
         )
 
     def status_line(self) -> str:
-        ctx = self.context_chars()
-        budget = max(1, self.config.max_context_chars)
-        pct = 100 * ctx / budget
-        return (
-            f"tier={self.main.tier} · effort={self.config.effort} · "
-            f"ctx {ctx // 1000}k/{budget // 1000}k ({pct:.0f}%) · {self.usage['requests']} reqs"
-        )
+        pct = 100 * self.context_chars() / max(1, self.config.max_context_chars)
+        return f"context {pct:.0f}% · effort {self.config.effort}"
 
     def set_plan_mode(self, on: bool) -> None:
         self.plan_mode = on
