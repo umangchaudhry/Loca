@@ -1,7 +1,7 @@
 [project]
 name = "loca"
 version = "0.1.0"
-description = "Loca - a local, Claude-Code-like agentic CLI that drives a model served by LM Studio (or any OpenAI-compatible endpoint)."
+description = "Loca - a local, open-source agentic coding CLI that runs open models on your own machine via llama.cpp (or any OpenAI-compatible endpoint)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -16,9 +16,13 @@ dependencies = [
 
 [project.optional-dependencies]
 web = ["beautifulsoup4>=4.12.0"]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 loca = "localagent.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["hatchling"]

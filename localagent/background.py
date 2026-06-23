@@ -1,8 +1,7 @@
 """Long-running background shell processes.
 
 Lets the agent start a process (e.g. a dev server, a build watcher), keep
-working, and poll its output later — like Claude Code's run_in_background /
-BashOutput.
+working, and poll its output incrementally while it runs.
 """
 
 from __future__ import annotations

@@ -1,0 +1,37 @@
+"""Shared pytest fixtures."""
+
+import io
+
+import pytest
+from rich.console import Console
+
+
+@pytest.fixture
+def quiet_console():
+    return Console(file=io.StringIO(), force_terminal=False)
+
+
+@pytest.fixture
+def make_agent(tmp_path, monkeypatch):
+    """Build a hermetic Agent: temp workspace, empty models dir, no global memory,
+    non-streaming, auto permissions. Tests inject a fake LLM client as needed.
+    """
+
+    def _make(**overrides):
+        from localagent.agent import Agent
+        from localagent.config import Config
+        import localagent.memory as memory
+
+        monkeypatch.setattr(memory, "USER_MEMORY", tmp_path / "no-user-agents.md")
+        models = tmp_path / "models"
+        models.mkdir(exist_ok=True)
+        cfg = Config(
+            workspace=str(tmp_path),
+            models_dir=str(models),
+            stream=False,
+            permission_mode=overrides.pop("permission_mode", "auto"),
+            **overrides,
+        )
+        return Agent(cfg, console=Console(file=io.StringIO(), force_terminal=False))
+
+    return _make

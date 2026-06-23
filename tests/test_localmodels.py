@@ -1,0 +1,44 @@
+from localagent.localmodels import DEFAULT_PROFILE, LocalModel, discover, profile_for
+
+
+def test_family_profiles():
+    g = profile_for("gpt-oss-20b-mxfp4.gguf")
+    assert g["temperature"] == 1.0 and g["repeat_penalty"] == 1.0  # Harmony: no penalty
+    q = profile_for("Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf")
+    assert q["temperature"] == 0.7 and q["top_k"] == 20
+    assert profile_for("some-random-model.gguf") is None  # unknown => None
+
+
+def test_discover_sorts_smallest_first(tmp_path):
+    (tmp_path / "big.gguf").write_bytes(b"x" * 2000)
+    (tmp_path / "small.gguf").write_bytes(b"x" * 500)
+    models = discover(tmp_path)
+    assert [m.name for m in models] == ["small", "big"]
+    assert models[0].size == 500
+
+
+def test_discover_groups_shards(tmp_path):
+    (tmp_path / "m-00001-of-00002.gguf").write_bytes(b"x" * 100)
+    (tmp_path / "m-00002-of-00002.gguf").write_bytes(b"x" * 100)
+    models = discover(tmp_path)
+    assert len(models) == 1
+    assert models[0].files == 2
+    assert models[0].size == 200
+    assert models[0].path.name == "m-00001-of-00002.gguf"  # first shard handed to server
+
+
+def test_discover_empty(tmp_path):
+    assert discover(tmp_path) == []
+
+
+def test_localmodel_default_profile(tmp_path):
+    p = tmp_path / "mystery.gguf"
+    p.write_bytes(b"x")
+    assert LocalModel(name="mystery", path=p, size=1).profile() == DEFAULT_PROFILE
+
+
+def test_localmodel_matches(tmp_path):
+    p = tmp_path / "Qwen3-Coder.gguf"
+    p.write_bytes(b"x")
+    lm = LocalModel(name="Qwen3-Coder", path=p, size=1)
+    assert lm.matches("qwen") and not lm.matches("llama")

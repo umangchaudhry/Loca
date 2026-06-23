@@ -11,7 +11,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PKG="$HERE/local-agent"
+PKG="$HERE"   # the package now lives at the repo root
 BIN="$HOME/.local/bin"
 MODELS="$HOME/.loca/models"
 
@@ -30,19 +30,21 @@ python3 -m venv "$PKG/.venv"
 "$PKG/.venv/bin/pip" install -q -e "$PKG"
 echo "✓ Loca installed (isolated venv at $PKG/.venv)"
 
-# 3. llama.cpp (provides llama-server for local .gguf models) --------------
+# 3. llama-server (runs local .gguf models) -------------------------------
+# Prefer an existing binary on PATH; otherwise download a prebuilt one into
+# ~/.loca/bin (no Homebrew required).
 if command -v llama-server >/dev/null 2>&1; then
   echo "✓ llama-server already present: $(command -v llama-server)"
-elif command -v brew >/dev/null 2>&1; then
-  echo "==> Installing llama.cpp via Homebrew (provides llama-server)…"
-  brew install llama.cpp
-  echo "✓ llama-server: $(command -v llama-server || echo 'check brew output')"
 else
-  echo "⚠ llama-server not found and Homebrew is not installed."
-  echo "  It's only needed to run local .gguf models. Install llama.cpp so that"
-  echo "  'llama-server' is on your PATH (https://github.com/ggml-org/llama.cpp),"
-  echo "  or set llama_server_bin in loca.toml. You can still use an OpenAI-compatible"
-  echo "  endpoint (LM Studio/Ollama) without it."
+  echo "==> Downloading a prebuilt llama-server (no Homebrew needed)…"
+  if "$PKG/.venv/bin/loca" --setup-llama; then
+    :
+  else
+    echo "⚠ Auto-download failed. Alternatives:"
+    echo "    brew install llama.cpp                 # if you use Homebrew"
+    echo "    https://github.com/ggml-org/llama.cpp  # build/download manually"
+    echo "  Or skip local models and point Loca at an OpenAI-compatible endpoint."
+  fi
 fi
 
 # 4. PATH symlink + models folder -----------------------------------------
