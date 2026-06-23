@@ -86,6 +86,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--pull", metavar="MODEL", nargs="?", const="",
         help="Download a curated model into the models folder (no value lists options), then exit.",
     )
+    p.add_argument(
+        "--setup-llama", action="store_true", dest="setup_llama",
+        help="Download a prebuilt llama-server into ~/.loca/bin (no Homebrew), then exit.",
+    )
     return p
 
 
@@ -310,6 +314,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.init:
         path = write_starter_config()
         console.print(f"Wrote starter config to [green]{path}[/green]. Edit it to taste.")
+        return 0
+
+    if args.setup_llama:
+        from . import provision
+
+        try:
+            provision.setup_llama(console)
+        except Exception as exc:
+            console.print(f"[red]Setup failed: {exc}[/red]")
+            return 1
         return 0
 
     # --pull / --models operate on the models folder and exit (no session needed).

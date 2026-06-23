@@ -47,10 +47,14 @@ class LlamaServerManager:
 
     def build_command(self, spec: ModelSpec, port: int) -> list[str]:
         gguf = str(Path(spec.gguf).expanduser())
+        # Resolve the binary: explicit path -> PATH -> ~/.loca/bin (auto-downloaded).
+        from .provision import find_llama_server
+
+        binary = find_llama_server(self.config.llama_server_bin) or self.config.llama_server_bin
         # --jinja enables OpenAI tool-calling; -ngl 99 offloads all layers to the
         # Apple GPU (Metal) — essential for usable speed on a 30B model. Both are
         # overridable via llama_server_args / server_args (llama.cpp takes the last).
-        cmd = [self.config.llama_server_bin, "-m", gguf,
+        cmd = [binary, "-m", gguf,
                "--host", "127.0.0.1", "--port", str(port), "--jinja", "-ngl", "99"]
         if spec.ctx:
             cmd += ["-c", str(spec.ctx)]
@@ -77,8 +81,9 @@ class LlamaServerManager:
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except FileNotFoundError:
                 raise RuntimeError(
-                    f"'{self.config.llama_server_bin}' not found. Install llama.cpp "
-                    "(e.g. `brew install llama.cpp`) or set llama_server_bin in loca.toml."
+                    f"'{self.config.llama_server_bin}' not found. Run `loca --setup-llama` "
+                    "to download it (no Homebrew needed), or `brew install llama.cpp`, or "
+                    "set llama_server_bin in loca.toml."
                 )
             base_url = f"http://127.0.0.1:{port}/v1"
             self._wait_ready(port, proc, tier)
