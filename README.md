@@ -58,7 +58,7 @@ installer falls back to instructions if it's missing).
 
 `./install.sh` does four things, all reversible:
 
-1. Creates an isolated Python venv at `local-agent/.venv` and installs the `loca`
+1. Creates an isolated Python venv at `.venv` and installs the `loca`
    package into it (your system Python is untouched).
 2. Installs **llama.cpp** via Homebrew — this provides `llama-server`, the engine
    that runs `.gguf` models. (Loca starts and stops it for you automatically.)

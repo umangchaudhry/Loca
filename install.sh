@@ -11,7 +11,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PKG="$HERE/local-agent"
+PKG="$HERE"   # the package now lives at the repo root
 BIN="$HOME/.local/bin"
 MODELS="$HOME/.loca/models"
 
