@@ -1,0 +1,16 @@
+# Local config (may contain endpoint/keys) — keep the .example committed
+loca.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# OS
+.DS_Store

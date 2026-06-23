@@ -1,0 +1,124 @@
+# Loca configuration. This file is OPTIONAL: by default Loca auto-discovers any
+# .gguf files in `models_dir` (~/.loca/models) and builds tiers from them — no
+# config needed. Copy to `loca.toml` and edit only to customize, or run `loca --init`.
+# Precedence: env vars > ./loca.toml > ~/.config/loca/config.toml > defaults.
+
+# --- Local models -----------------------------------------------------------
+models_dir = "~/.loca/models"   # folder Loca scans for .gguf files (drop models here)
+
+# --- LLM / endpoint (only needed to use a remote OpenAI-compatible server) ---
+# Leave these as-is for the local-models flow above. To use LM Studio / Ollama /
+# vLLM instead, point base_url/model at that server.
+base_url = "http://localhost:1234/v1"
+api_key = "lm-studio"          # LM Studio ignores this; the SDK just needs a value
+model = ""                      # used when no tiers/gguf are configured; "" = auto-detect
+temperature = 0.2
+max_tokens = 4096
+context_messages = 40           # hard cap on recent messages kept in context
+max_context_chars = 48000       # over this, older turns are summarized (not dropped)
+compact_keep_recent = 6         # recent messages kept verbatim when compacting
+
+# --- Agent behaviour ---
+permission_mode = "ask"         # ask | allowlist | auto
+restrict_to_workspace = true    # prompt before touching files outside the workspace
+show_reasoning = true           # show <think> reasoning (dimmed) from local models
+# Fine-grained rules that override the mode (precedence: deny > ask > allow).
+# Form: "Tool(glob)" or "Tool". Aliases: Bash/Shell=run_shell, Write=write_file,
+# Edit=edit_file, Read=read_file, or "*" for any tool.
+# allow_rules = ["run_shell(git status*)", "run_shell(ls*)"]
+# deny_rules  = ["run_shell(git push*)", "write_file(*.env)", "delete_path(*)"]
+# ask_rules   = ["run_shell(git commit*)"]
+effort = "medium"               # low | medium | high | max (tier choice + thoroughness)
+plan_mode = false               # start read-only; investigate then present a plan
+stream = true                   # stream model output token-by-token
+max_steps = 25                  # max tool calls per turn (main agent)
+subagent_max_steps = 15         # max tool calls per sub-agent
+max_subagent_depth = 2          # how deep sub-agents may spawn sub-agents
+max_parallel_agents = 4         # max sub-agents run concurrently (spawn_agents)
+shell_timeout = 120             # seconds before a shell command is killed
+max_output_chars = 16000        # truncate tool output longer than this
+
+# Commands auto-run in "allowlist" mode (binary name must match; no ; && | > etc.)
+allowlist = [
+    "ls", "pwd", "cat", "head", "tail", "wc", "echo", "date", "whoami",
+    "grep", "rg", "find", "tree", "stat", "file", "which", "type",
+    "git", "python", "python3", "pip", "pip3", "node", "npm", "pnpm",
+    "uv", "cargo", "go", "ruff", "pytest", "jq", "env", "uname",
+]
+
+# --- Workspace / capabilities ---
+workspace = "."                 # directory the agent operates in
+skills_dir = "skills"           # relative to workspace, or absolute
+commands_dir = ".loca/commands" # user-defined /slash commands (*.md)
+memory_file = "AGENTS.md"       # persistent memory loaded each session
+enable_web = true               # web_fetch / web_search tools
+
+# --- Lifecycle hooks (OPTIONAL) ---------------------------------------------
+# Run shell commands at: SessionStart, UserPromptSubmit, PreToolUse,
+# PostToolUse, Stop. Hooks get JSON on stdin + LOCA_* env vars. A non-zero
+# PreToolUse exit BLOCKS the tool. Example: auto-format after every edit, and
+# refuse pushes.
+# [[hooks]]
+# event = "PostToolUse"
+# matcher = "edit_file"          # tool-name glob (PreToolUse/PostToolUse only)
+# command = "ruff format . >/dev/null 2>&1 || true"
+#
+# [[hooks]]
+# event = "PreToolUse"
+# matcher = "run_shell"
+# command = "grep -q 'git push' <<< \"$LOCA_TOOL_ARGS\" && { echo 'pushes are blocked'; exit 2; } || exit 0"
+
+# --- Model tiers & routing (OPTIONAL) ---------------------------------------
+# Define tiers to let Loca pick between a small/fast model and a large/powerful
+# one. Load BOTH models in LM Studio (it serves them by id on the same port;
+# enable Just-In-Time model loading so the second loads on demand).
+#
+# routing_mode = "auto"          # auto = classify each task and pick a tier
+# default_tier = "large"         # tier the main agent uses (and the auto fallback)
+# router_tier  = "small"         # cheap tier used to classify tasks in auto mode
+# vision_tier  = "vision"        # tier used automatically when a turn has an image
+
+# [models.small]
+# model = "qwen3-4b"
+# description = "Fast and cheap. Good for simple edits, quick questions, summaries."
+# # optional per-tier overrides:
+# # base_url = "http://localhost:1234/v1"
+# # temperature = 0.3
+
+# [models.large]
+# model = "qwen3-30b-a3b"
+# description = "Slower but powerful. Use for complex reasoning, multi-step coding, debugging."
+
+# [models.vision]
+# model = "qwen3-vl-8b"
+# description = "Vision-language model, used automatically for image turns."
+
+# --- Managed local inference (OPTIONAL, no LM Studio needed) -----------------
+# Point a tier at a .gguf file and Loca launches + manages a llama.cpp
+# `llama-server` for it (lazily; killed on exit). Needs the llama-server binary
+# on PATH (e.g. `brew install llama.cpp`). Per-tier `base_url` still works too,
+# so you can instead run your own llama-server/Ollama and point Loca at it.
+# llama_server_bin = "llama-server"
+# llama_server_timeout = 180       # seconds to wait for a model to load
+# llama_server_args = []           # extra args applied to every managed server
+#
+# [models.large]
+# gguf = "/Users/me/models/Qwen3-30B-A3B-Q4_K_M.gguf"
+# ctx = 16384
+# description = "Powerful local model, served by a managed llama-server."
+#
+# [models.vision]
+# gguf = "/Users/me/models/Qwen3-VL-8B-Q4_K_M.gguf"
+# mmproj = "/Users/me/models/Qwen3-VL-8B-mmproj.gguf"   # vision projector
+# description = "Local VL model for images."
+
+# --- MCP servers (OPTIONAL) -------------------------------------------------
+# Connect external Model Context Protocol servers (stdio). Their tools appear
+# as mcp__<server>__<tool>. See https://modelcontextprotocol.io for servers.
+# [mcp_servers.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/Users/me/projects"]
+#
+# [mcp_servers.git]
+# command = "uvx"
+# args = ["mcp-server-git", "--repository", "."]

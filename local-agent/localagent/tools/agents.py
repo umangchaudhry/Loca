@@ -1,0 +1,241 @@
+"""Tools for sub-agents, model/effort control, plan presentation, and todos."""
+
+from __future__ import annotations
+
+import sys
+from typing import Any
+
+from rich.panel import Panel
+from rich.prompt import Prompt
+
+from .base import Tool, ToolContext
+
+
+def _spawn_agent(args: dict[str, Any], ctx: ToolContext) -> str:
+    if ctx.core is None:
+        return "Error: sub-agents are not available in this context."
+    task = args.get("task", "").strip()
+    if not task:
+        return "Error: 'task' is required."
+    tier = args.get("tier") or None
+    context = args.get("context")
+    return ctx.core.run_subagent(task, tier=tier, context=context, agent=args.get("agent") or None)
+
+
+def _spawn_agents(args: dict[str, Any], ctx: ToolContext) -> str:
+    if ctx.core is None:
+        return "Error: sub-agents are not available in this context."
+    tasks = args.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        return "Error: 'tasks' must be a non-empty list of {task, tier?, context?} objects."
+    clean: list[dict[str, Any]] = []
+    for t in tasks:
+        if isinstance(t, dict) and t.get("task"):
+            clean.append({"task": str(t["task"]), "tier": t.get("tier"),
+                          "context": t.get("context"), "agent": t.get("agent")})
+    if not clean:
+        return "Error: no valid tasks (each needs a 'task' field)."
+    return ctx.core.run_subagents(clean)
+
+
+def _set_model(args: dict[str, Any], ctx: ToolContext) -> str:
+    core = ctx.core
+    cfg = ctx.config
+    if core is None:
+        return "Error: model configuration is not available in this context."
+
+    # No args => report current state.
+    if not args.get("default_tier") and not args.get("routing_mode"):
+        return (
+            f"default_tier={core.models.default_tier()}, "
+            f"routing_mode={cfg.routing_mode}, "
+            f"tiers=[{', '.join(core.models.tiers())}]"
+        )
+
+    changed = []
+    new_tier = args.get("default_tier")
+    if new_tier:
+        if not core.models.has_tier(new_tier):
+            return f"Unknown tier '{new_tier}'. Available: {', '.join(core.models.tiers())}"
+        cfg.default_tier = new_tier
+        core.main.tier = new_tier  # take effect immediately for the main agent
+        changed.append(f"default_tier={new_tier}")
+
+    new_mode = args.get("routing_mode")
+    if new_mode:
+        if new_mode not in ("manual", "auto"):
+            return "routing_mode must be 'manual' or 'auto'."
+        if new_mode == "auto" and len(core.models.tiers()) < 2:
+            return "Cannot enable auto routing: only one model tier is configured."
+        cfg.routing_mode = new_mode
+        changed.append(f"routing_mode={new_mode}")
+
+    new_effort = args.get("effort")
+    if new_effort:
+        try:
+            core.set_effort(new_effort)
+        except ValueError as exc:
+            return str(exc)
+        changed.append(f"effort={new_effort}")
+
+    return "Updated: " + ", ".join(changed) if changed else "No changes."
+
+
+def _present_plan(args: dict[str, Any], ctx: ToolContext) -> str:
+    plan = args.get("plan", "").strip()
+    if not plan:
+        return "Error: 'plan' is required."
+    ctx.console.print(Panel(plan, title="Proposed plan", border_style="green"))
+    core = ctx.core
+    if not sys.stdin.isatty():
+        return (
+            "Plan presented (non-interactive session). Not auto-executing — the user "
+            "will review. Stop here."
+        )
+    answer = Prompt.ask(
+        "  Approve this plan and start executing?", choices=["y", "n"], default="y"
+    ).lower()
+    if answer == "y":
+        if core is not None:
+            core.set_plan_mode(False)
+        return "User APPROVED the plan. Plan mode is now OFF — implement the plan now."
+    return (
+        "User did NOT approve. Stay in plan mode, incorporate any feedback, and "
+        "present a revised plan."
+    )
+
+
+def _update_todos(args: dict[str, Any], ctx: ToolContext) -> str:
+    core = ctx.core
+    if core is None:
+        return "Error: todos unavailable in this context."
+    items = args.get("todos")
+    if not isinstance(items, list):
+        return "Error: 'todos' must be a list of {content, status} objects."
+    cleaned = []
+    for it in items:
+        if isinstance(it, dict) and it.get("content"):
+            cleaned.append(
+                {"content": str(it["content"]), "status": str(it.get("status", "pending"))}
+            )
+    core.todos = cleaned
+    marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+    lines = [f"{marks.get(t['status'], '[ ]')} {t['content']}" for t in cleaned]
+    rendered = "\n".join(lines) or "(empty)"
+    ctx.console.print(Panel(rendered, title="To-dos", border_style="blue"))
+    return "Todos updated:\n" + rendered
+
+
+TOOLS = [
+    Tool(
+        name="spawn_agent",
+        description=(
+            "Delegate a focused subtask to a fresh sub-agent that has the same tools "
+            "but its own clean context. Use this to parallelize or isolate work (e.g. "
+            "'explore the codebase and report the entry points', 'write and run tests "
+            "for module X'). Optionally pin which model tier the sub-agent uses; if "
+            "omitted, the router picks one based on the subtask. The sub-agent runs to "
+            "completion and returns a text summary — it cannot ask the user questions."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Self-contained instructions for the sub-agent."},
+                "tier": {"type": "string", "description": "Model tier to use (e.g. 'small' or 'large'). Optional."},
+                "agent": {"type": "string", "description": "Name of a predefined named agent (see system prompt). Optional."},
+                "context": {"type": "string", "description": "Relevant context to hand the sub-agent. Optional."},
+            },
+            "required": ["task"],
+        },
+        run=_spawn_agent,
+    ),
+    Tool(
+        name="spawn_agents",
+        description=(
+            "Run MULTIPLE sub-agents in parallel and get all their results back together. "
+            "Use this to fan out independent subtasks (e.g. investigate several modules at "
+            "once, or run separate analyses) so they execute concurrently instead of one "
+            "after another. Each task may pin its own model tier; omit it to let the router "
+            "choose. Tasks must be independent — they run at the same time and share the "
+            "filesystem. Returns a labelled section per sub-agent."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "description": "The subtasks to run concurrently.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "task": {"type": "string", "description": "Self-contained instructions."},
+                            "tier": {"type": "string", "description": "Model tier (e.g. 'small'/'large'). Optional."},
+                            "agent": {"type": "string", "description": "Predefined named agent to use. Optional."},
+                            "context": {"type": "string", "description": "Context for this sub-agent. Optional."},
+                        },
+                        "required": ["task"],
+                    },
+                }
+            },
+            "required": ["tasks"],
+        },
+        run=_spawn_agents,
+    ),
+    Tool(
+        name="set_model",
+        description=(
+            "Change which model the agent uses, how it routes, or the effort level. "
+            "Call this when the user asks to switch models (e.g. 'use the small model', "
+            "'auto-pick models') or change effort (e.g. 'put more effort in', 'be quick'). "
+            "Call with no arguments to report the current settings."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "default_tier": {"type": "string", "description": "Tier the main agent should use (e.g. 'small', 'large')."},
+                "routing_mode": {"type": "string", "enum": ["manual", "auto"], "description": "'manual' = always use default_tier; 'auto' = pick per task."},
+                "effort": {"type": "string", "enum": ["low", "medium", "high", "max"], "description": "Effort dial: low=cheap/fast, high/max=powerful/thorough."},
+            },
+        },
+        run=_set_model,
+    ),
+    Tool(
+        name="present_plan",
+        description=(
+            "Present a step-by-step implementation plan to the user for approval. Use this "
+            "in plan mode once you've finished investigating. The user approves before any "
+            "changes are made; on approval, plan mode is turned off so you can implement."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {"plan": {"type": "string", "description": "The plan, as concise numbered steps."}},
+            "required": ["plan"],
+        },
+        run=_present_plan,
+    ),
+    Tool(
+        name="update_todos",
+        description=(
+            "Maintain a visible task checklist for multi-step work. Pass the full list each "
+            "time. Mark items 'pending', 'in_progress', or 'completed' as you go."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string"},
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                        },
+                        "required": ["content", "status"],
+                    },
+                }
+            },
+            "required": ["todos"],
+        },
+        run=_update_todos,
+    ),
+]

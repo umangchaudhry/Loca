@@ -1,0 +1,422 @@
+"""Command-line entry point and interactive REPL for Loca."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from rich.console import Console
+from rich.panel import Panel
+
+from . import __version__, download, session as sessions
+from .agent import Agent
+from .config import VALID_EFFORT, VALID_MODES, VALID_ROUTING, load_config, write_starter_config
+from .localmodels import discover, resolve_models_dir
+from .mentions import build_turn_content
+
+console = Console()
+
+BANNER = """[bold]Loca[/bold] — local Claude-Code-like agent (v{ver})
+Default model: [cyan]{model}[/cyan]   Endpoint: [dim]{url}[/dim]
+Permission: [yellow]{mode}[/yellow]   Routing: [yellow]{routing}[/yellow]   Effort: [yellow]{effort}[/yellow]   Tiers: [cyan]{tiers}[/cyan]
+Plan mode: [yellow]{plan}[/yellow]   Workspace: [dim]{ws}[/dim]
+Type your request, or /help for commands. Ctrl-D or /exit to quit."""
+
+HELP = """\
+[bold]Commands[/bold]
+  /help            Show this help
+  /mode [m]        Show or set permission mode: ask | allowlist | auto
+  /plan [on|off]   Toggle read-only plan mode
+  /effort [level]  Show or set effort: low | medium | high | max
+  /route [m]       Show or set routing mode: manual | auto
+  /tier [name]     Show or set the default model tier
+  /models          List model tiers and what the server currently has loaded
+  /model [name]    Set the model id of the current default tier
+  /skills          List installed skills
+  /tools           List enabled tools
+  /memory          Show the persistent project memory file
+  /commands        List user-defined slash commands (.loca/commands/*.md)
+  /mcp             List connected MCP servers and their tools
+  /agents          List named sub-agents (.loca/agents/*.md)
+  /todos           Show the current task checklist
+  /compact         Summarize older turns to free up context now
+  /context, /cost  Show context-window usage and token estimates
+  /save [name]     Save the conversation
+  /resume [name]   Resume a saved conversation (no name = list)
+  /sessions        List saved conversations
+  /clear           Clear the conversation (reloads skills + memory)
+  /exit, /quit     Quit
+
+[bold]Permission modes[/bold]
+  ask        Approve every shell command / file write
+  allowlist  Auto-run allowlisted commands; ask for the rest
+  auto       Run everything without asking (sandboxes only)
+
+[bold]Routing modes[/bold]
+  manual     Always use the default tier
+  auto       Classify each task and pick a tier (needs 2+ tiers)
+
+You can also just ask in plain English, e.g. "use the small model" or
+"auto-pick models" — the agent will reconfigure itself.
+"""
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="loca", description="Local Claude-Code-like agent.")
+    p.add_argument("--version", action="version", version=f"loca {__version__}")
+    p.add_argument("--init", action="store_true", help="Write a starter loca.toml and exit.")
+    p.add_argument("--model", help="Model id to use (overrides config).")
+    p.add_argument("--base-url", dest="base_url", help="OpenAI-compatible base URL.")
+    p.add_argument("--mode", choices=VALID_MODES, help="Permission mode.")
+    p.add_argument("--route", choices=VALID_ROUTING, dest="routing_mode", help="Routing mode.")
+    p.add_argument("--effort", choices=VALID_EFFORT, help="Effort level.")
+    p.add_argument("--tier", dest="default_tier", help="Default model tier.")
+    p.add_argument("--plan", action="store_true", help="Start in read-only plan mode.")
+    p.add_argument("--no-stream", action="store_true", help="Disable streaming output.")
+    p.add_argument("--workspace", help="Directory the agent operates in.")
+    p.add_argument("--resume", metavar="NAME", help="Resume a saved session by name.")
+    p.add_argument("-p", "--prompt", help="Run a single prompt non-interactively and exit.")
+    p.add_argument("--models-dir", dest="models_dir", help="Folder of local .gguf models.")
+    p.add_argument(
+        "--models", action="store_true", dest="list_models",
+        help="List configured tiers and local GGUF models, then exit.",
+    )
+    p.add_argument(
+        "--pull", metavar="MODEL", nargs="?", const="",
+        help="Download a curated model into the models folder (no value lists options), then exit.",
+    )
+    return p
+
+
+def _local_models_text(config) -> str:
+    """A listing of discovered local GGUFs, marking which tier (if any) uses each."""
+    d = resolve_models_dir(config.models_dir)
+    found = discover(config.models_dir)
+    used: dict[str, list[str]] = {}
+    for tier, spec in (config.models or {}).items():
+        if getattr(spec, "gguf", ""):
+            used.setdefault(str(Path(spec.gguf).expanduser().resolve()), []).append(tier)
+    lines = [f"[bold]Local models[/bold] [dim]({d})[/dim]"]
+    if not found:
+        lines.append("  [dim](none yet — drop a .gguf here, or run `loca --pull <name>`)[/dim]")
+    else:
+        for lm in found:
+            tiers = used.get(str(lm.path.expanduser().resolve()), [])
+            tag = f" [green]→ {', '.join(tiers)}[/green]" if tiers else ""
+            shard = f" [dim]·{lm.files} shards[/dim]" if lm.files > 1 else ""
+            lines.append(f"  - {lm.name} [dim]({lm.size_gb:.1f} GB){shard}[/dim]{tag}")
+    return "\n".join(lines)
+
+
+def _slash(agent: Agent, line: str) -> bool:
+    """Handle a /command. Returns False to signal exit."""
+    parts = line.strip().split(maxsplit=1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("/exit", "/quit"):
+        return False
+    if cmd == "/help":
+        console.print(HELP)
+    elif cmd == "/mode":
+        if arg:
+            try:
+                agent.permissions.set_mode(arg)
+                console.print(f"Permission mode set to [yellow]{arg}[/yellow].")
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/red]")
+        else:
+            console.print(f"Permission mode: [yellow]{agent.permissions.mode}[/yellow]")
+    elif cmd == "/plan":
+        if arg in ("off", "false", "0"):
+            agent.set_plan_mode(False)
+        elif arg in ("on", "true", "1", ""):
+            agent.set_plan_mode(not agent.plan_mode if arg == "" else True)
+        console.print(f"Plan mode: [yellow]{'ON' if agent.plan_mode else 'OFF'}[/yellow]")
+    elif cmd == "/effort":
+        if arg:
+            try:
+                agent.set_effort(arg)
+                console.print(f"Effort set to [yellow]{arg}[/yellow].")
+            except ValueError as exc:
+                console.print(f"[red]{exc}[/red]")
+        else:
+            console.print(f"Effort: [yellow]{agent.config.effort}[/yellow]")
+    elif cmd == "/route":
+        if arg:
+            if arg not in VALID_ROUTING:
+                console.print(f"[red]routing mode must be one of {VALID_ROUTING}[/red]")
+            elif arg == "auto" and len(agent.models.tiers()) < 2:
+                console.print("[red]auto routing needs 2+ model tiers (see /models)[/red]")
+            else:
+                agent.config.routing_mode = arg
+                console.print(f"Routing mode set to [yellow]{arg}[/yellow].")
+        else:
+            console.print(f"Routing mode: [yellow]{agent.config.routing_mode}[/yellow]")
+    elif cmd == "/tier":
+        if arg:
+            if not agent.models.has_tier(arg):
+                console.print(f"[red]Unknown tier. Tiers: {', '.join(agent.models.tiers())}[/red]")
+            else:
+                agent.config.default_tier = arg
+                agent.main.tier = arg
+                console.print(f"Default tier set to [cyan]{arg}[/cyan].")
+        else:
+            console.print(f"Default tier: [cyan]{agent.models.default_tier()}[/cyan]")
+    elif cmd == "/models":
+        console.print(_local_models_text(agent.config))
+        console.print("[bold]Configured tiers[/bold]\n" + agent.models.describe())
+        if agent.config.vision_tier:
+            console.print(f"[dim]vision tier: {agent.config.vision_tier}[/dim]")
+        console.print("[bold]Managed llama-servers[/bold]\n" + agent.llama.describe())
+        loaded = agent.models.list_server_models()
+        console.print("\n[bold]Loaded on server[/bold]\n" + ("\n".join(f"  - {m}" for m in loaded) or "  (none / server unreachable)"))
+    elif cmd == "/model":
+        tier = agent.models.default_tier()
+        if arg:
+            matches = [lm for lm in discover(agent.config.models_dir) if lm.matches(arg)]
+            if matches:
+                lm = min(matches, key=lambda m: len(m.name))  # closest/shortest match
+                agent.use_local_model(lm, tier)
+                console.print(
+                    f"Tier [cyan]{tier}[/cyan] → local model [green]{lm.name}[/green] "
+                    f"({lm.size_gb:.1f} GB). Loads on your next message."
+                )
+            else:
+                agent.models.spec(tier).model = arg
+                agent.models._clients.pop(tier, None)  # rebuild client with the new id
+                console.print(f"Set tier [cyan]{tier}[/cyan] model id to [cyan]{arg}[/cyan].")
+        else:
+            spec = agent.models.spec(tier)
+            cur = Path(spec.gguf).name if spec.gguf else (spec.model or "(auto)")
+            console.print(f"Tier [cyan]{tier}[/cyan] model: [cyan]{cur}[/cyan]")
+    elif cmd == "/skills":
+        console.print(agent.skills.catalog())
+    elif cmd == "/tools":
+        console.print("\n".join(f"  - {n}" for n in agent.registry.names()))
+    elif cmd == "/memory":
+        mem = Path(agent.config.memory_file)
+        if not mem.is_absolute():
+            mem = agent.workspace / mem
+        if mem.is_file():
+            console.print(Panel(mem.read_text(encoding="utf-8"), title=str(mem)))
+        else:
+            console.print(f"[dim]No memory file at {mem}[/dim]")
+    elif cmd == "/todos":
+        if not agent.todos:
+            console.print("[dim]No todos.[/dim]")
+        else:
+            marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+            console.print("\n".join(f"{marks.get(t['status'], '[ ]')} {t['content']}" for t in agent.todos))
+    elif cmd == "/save":
+        try:
+            name = sessions.save(agent, arg or None)
+            console.print(f"Saved session as [green]{name}[/green].")
+        except Exception as exc:
+            console.print(f"[red]Save failed: {exc}[/red]")
+    elif cmd == "/resume":
+        if not arg:
+            names = sessions.list_sessions()
+            console.print("Saved sessions:\n" + ("\n".join(f"  - {n}" for n in names) or "  (none)"))
+        else:
+            try:
+                console.print(sessions.resume(agent, arg))
+            except Exception as exc:
+                console.print(f"[red]Resume failed: {exc}[/red]")
+    elif cmd == "/sessions":
+        names = sessions.list_sessions()
+        console.print("Saved sessions:\n" + ("\n".join(f"  - {n}" for n in names) or "  (none)"))
+    elif cmd == "/compact":
+        console.print(agent.compact())
+    elif cmd in ("/context", "/cost"):
+        console.print(agent.context_report())
+    elif cmd == "/commands":
+        console.print(agent.commands.catalog())
+    elif cmd == "/mcp":
+        console.print("[bold]MCP servers[/bold]\n" + agent.mcp.describe())
+    elif cmd == "/agents":
+        console.print("[bold]Named sub-agents[/bold]\n" + agent.agentdefs.catalog())
+    elif cmd == "/clear":
+        agent.clear()
+        console.print("[dim]Conversation cleared.[/dim]")
+    else:
+        # Fall through to user-defined commands, then MCP prompts.
+        name = cmd[1:]
+        custom = agent.commands.get(name)
+        if custom is not None:
+            agent.run_turn(custom.render(arg))
+        elif name in agent.mcp.prompt_names():
+            rendered = agent.mcp.render_prompt(name, _mcp_prompt_args(agent.mcp, name, arg))
+            if rendered:
+                agent.run_turn(rendered)
+            else:
+                console.print(f"[red]MCP prompt '{name}' returned nothing.[/red]")
+        else:
+            console.print(f"[red]Unknown command: {cmd}[/red] (try /help)")
+    return True
+
+
+def _mcp_prompt_args(manager, name: str, arg: str) -> dict:
+    decl = manager.prompt_arguments(name)
+    if decl and len(decl) == 1 and "=" not in arg:
+        return {decl[0]: arg} if arg else {}
+    out = {}
+    for tok in arg.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def _interactive(agent: Agent) -> None:
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.history import InMemoryHistory
+
+        session: PromptSession = PromptSession(history=InMemoryHistory())
+        read = lambda: session.prompt("\n› ")  # noqa: E731
+    except Exception:
+        read = lambda: input("\n› ")  # noqa: E731
+
+    while True:
+        try:
+            line = read()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]Bye.[/dim]")
+            return
+        if not line.strip():
+            continue
+        if line.strip().startswith("/"):
+            if not _slash(agent, line):
+                console.print("[dim]Bye.[/dim]")
+                return
+            continue
+        try:
+            content, attached = build_turn_content(line, agent.workspace)
+            if attached:
+                console.print(f"[dim](attached: {', '.join(attached)})[/dim]")
+            agent.run_turn(content)
+            console.print(f"[dim]· {agent.status_line()}[/dim]")
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Interrupted.[/yellow]")
+        except Exception as exc:
+            console.print(f"[red]Error: {type(exc).__name__}: {exc}[/red]")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+
+    if args.init:
+        path = write_starter_config()
+        console.print(f"Wrote starter config to [green]{path}[/green]. Edit it to taste.")
+        return 0
+
+    # --pull / --models operate on the models folder and exit (no session needed).
+    if args.pull is not None:
+        config = load_config({"models_dir": args.models_dir} if args.models_dir else None)
+        if not args.pull:
+            console.print(download.available())
+            return 0
+        try:
+            download.pull(args.pull, config.models_dir)
+        except Exception as exc:
+            console.print(f"[red]Pull failed: {exc}[/red]")
+            return 1
+        console.print(f"[green]Downloaded[/green] {args.pull} → {resolve_models_dir(config.models_dir)}")
+        return 0
+
+    if args.list_models:
+        from .llm import ModelRegistry
+
+        config = load_config({"models_dir": args.models_dir} if args.models_dir else None)
+        console.print(_local_models_text(config))
+        console.print("\n[bold]Configured tiers[/bold]\n" + ModelRegistry(config).describe())
+        return 0
+
+    overrides = {
+        "model": args.model,
+        "base_url": args.base_url,
+        "permission_mode": args.mode,
+        "routing_mode": args.routing_mode,
+        "effort": args.effort,
+        "default_tier": args.default_tier,
+        "workspace": args.workspace,
+        "models_dir": args.models_dir,
+    }
+    config = load_config({k: v for k, v in overrides.items() if v})
+    if args.plan:
+        config.plan_mode = True
+    if args.no_stream:
+        config.stream = False
+
+    try:
+        agent = Agent(config, console=console)
+    except Exception as exc:
+        console.print(f"[red]Failed to start: {exc}[/red]")
+        return 1
+
+    if args.resume:
+        try:
+            console.print(sessions.resume(agent, args.resume))
+        except Exception as exc:
+            console.print(f"[red]Resume failed: {exc}[/red]")
+            return 1
+
+    # Resolve the default tier's model now so we fail fast with a friendly message.
+    # For a managed local gguf, defer starting llama-server until the first message
+    # (keeps startup instant); just sanity-check the file is present.
+    default_spec = agent.models.spec(agent.models.default_tier())
+    if default_spec.gguf:
+        gguf_path = Path(default_spec.gguf).expanduser()
+        if not gguf_path.is_file():
+            console.print(f"[red]Model file not found: {gguf_path}[/red]")
+            console.print(
+                f"[dim]Drop a .gguf in {resolve_models_dir(config.models_dir)}, "
+                "or run `loca --pull <name>`.[/dim]"
+            )
+            return 1
+        model = f"{gguf_path.name} (llama.cpp · loads on first message)"
+    else:
+        try:
+            model = agent.models.client().resolve_model()
+        except Exception as exc:
+            console.print(f"[red]{exc}[/red]")
+            return 1
+
+    start = agent.hooks.run("SessionStart", payload={"workspace": str(agent.workspace)})
+    if start.output:
+        console.print(f"[dim][SessionStart hook]\n{start.output}[/dim]")
+
+    try:
+        if args.prompt:
+            agent.run_turn(args.prompt)
+            return 0
+
+        console.print(
+            Panel(
+                BANNER.format(
+                    ver=__version__,
+                    model=model,
+                    url=config.base_url,
+                    mode=config.permission_mode,
+                    routing=config.routing_mode,
+                    effort=config.effort,
+                    plan="ON" if agent.plan_mode else "OFF",
+                    tiers=", ".join(agent.models.tiers()),
+                    ws=agent.workspace,
+                ),
+                border_style="cyan",
+            )
+        )
+        console.print(_local_models_text(config))
+        _interactive(agent)
+        return 0
+    finally:
+        agent.mcp.stop_all()
+        agent.background.stop_all()
+        agent.llama.stop_all()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

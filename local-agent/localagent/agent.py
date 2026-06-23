@@ -1,0 +1,612 @@
+"""The agent loop and session.
+
+* :class:`AgentRunner` owns one conversation: it sends the message window + tool
+  schemas to a model (chosen by tier), runs any tool calls, and repeats.
+* :class:`Agent` is the session/core: it wires up shared services (tools,
+  permissions, skills, model registry, router), runs the interactive turn on a
+  main runner, and spawns sub-agents on demand.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+
+from .agentdefs import AgentDefManager
+from .background import BackgroundManager
+from .commands import CommandManager
+from .config import Config, EFFORT_PROFILES
+from .hooks import HookManager
+from .llm import ModelRegistry
+from .mcp import MCPManager
+from .permissions import PermissionManager
+from .prompts import build_named_subagent_prompt, build_subagent_prompt, build_system_prompt
+from .reasoning import ReasoningFilter, strip_reasoning
+from .routing import Router
+from .toolcalls import recover_tool_calls, strip_tool_call_text
+from .servers import LlamaServerManager
+from .skills import SkillManager
+from .tools import ToolContext, build_registry
+
+
+class AgentRunner:
+    """One conversation against a chosen model tier."""
+
+    def __init__(
+        self,
+        core: "Agent",
+        tier: str,
+        system: str,
+        label: str | None = None,
+        depth: int = 0,
+        tag: str | None = None,
+        allowed_tools: list[str] | None = None,
+    ):
+        self.core = core
+        self.tier = tier
+        self.label = label  # None for the main agent; "sub:<tier>" for sub-agents
+        self.depth = depth  # nesting level (0 = main)
+        self.tag = tag  # short id for parallel sub-agents, e.g. "A1"
+        self.allowed_tools = allowed_tools  # None => all tools
+        self.messages: list[dict[str, Any]] = []
+        self.reset_system(system)
+
+    @property
+    def _is_sub(self) -> bool:
+        return self.label is not None
+
+    @property
+    def _prefix(self) -> str:
+        if not self._is_sub:
+            return ""
+        indent = "  " * max(1, self.depth)
+        return f"{indent}[{self.tag}] " if self.tag else indent
+
+    def _emit(self, renderable: Any) -> None:
+        """Print, serializing across parallel sub-agents so lines stay intact."""
+        if self._is_sub:
+            with self.core.io_lock:
+                self.core.console.print(renderable)
+        else:
+            self.core.console.print(renderable)
+
+    def reset_system(self, system: str) -> None:
+        self.messages = [{"role": "system", "content": system}]
+
+    def _window(self) -> list[dict[str, Any]]:
+        system = self.messages[0]
+        rest = self.messages[1:]
+        keep = self.core.config.context_messages
+        if len(rest) <= keep:
+            return self.messages
+        rest = rest[-keep:]
+        while rest and rest[0].get("role") == "tool":
+            rest = rest[1:]
+        return [system] + rest
+
+    def run(self, user_input: str) -> str:
+        # Register as the current runner for this thread so nested spawns can
+        # read our depth (works for sequential and parallel sub-agents alike).
+        prev = getattr(self.core._tls, "runner", None)
+        self.core._tls.runner = self
+        try:
+            return self._run(user_input)
+        finally:
+            self.core._tls.runner = prev
+
+    def _run(self, user_input: str) -> str:
+        self.messages.append({"role": "user", "content": user_input})
+        console = self.core.console
+        base = self.core.config.subagent_max_steps if self._is_sub else self.core.config.max_steps
+        max_steps = max(1, int(round(base * self.core.step_scale())))
+        # Stream only the main agent's output; sub-agent output is dimmed/summarized.
+        streaming = self.core.config.stream and not self._is_sub
+        final_text = ""
+
+        show_reasoning = self.core.config.show_reasoning
+
+        for _ in range(max_steps):
+            client = self.core.models.client(self.tier)
+            on_text = None
+            rf: ReasoningFilter | None = None
+            if streaming:
+                rf = ReasoningFilter()
+
+                def on_text(delta: str, _rf: ReasoningFilter = rf) -> None:
+                    for text, is_reason in _rf.feed(delta):
+                        if is_reason:
+                            if show_reasoning:
+                                console.print(text, end="", style="dim", markup=False, highlight=False)
+                        else:
+                            console.print(text, end="", markup=False, highlight=False)
+
+            window = self._window()
+            message = client.chat(
+                window,
+                tools=self.core.registry.schemas(self.allowed_tools),
+                stream=streaming,
+                on_text=on_text,
+            )
+            self.core.record_usage(window, message.content)
+            if streaming and rf is not None:
+                for text, is_reason in rf.flush():
+                    if is_reason and show_reasoning:
+                        console.print(text, end="", style="dim", markup=False, highlight=False)
+                    elif not is_reason:
+                        console.print(text, end="", markup=False, highlight=False)
+                if message.content:
+                    console.print()  # newline after the streamed text
+
+            # Keep reasoning out of the stored conversation (saves context).
+            clean_content, _ = strip_reasoning(message.content)
+            tool_calls = getattr(message, "tool_calls", None) or []
+            # Recover tool calls a local model emitted as text instead of as a
+            # structured call (e.g. Qwen3-Coder occasionally drops the <tool_call>
+            # wrapper, so the server can't parse it). Keeps the loop from stalling.
+            if not tool_calls and clean_content:
+                recovered = recover_tool_calls(clean_content)
+                if recovered:
+                    tool_calls = recovered
+                    clean_content = strip_tool_call_text(clean_content)
+                    self._emit(
+                        f"[dim]{self._prefix}(recovered {len(recovered)} tool call(s) "
+                        "from text output)[/dim]"
+                    )
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": clean_content}
+            if tool_calls:
+                assistant_msg["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                    }
+                    for tc in tool_calls
+                ]
+            self.messages.append(assistant_msg)
+
+            if clean_content:
+                if streaming:
+                    pass  # already printed live via on_text
+                elif self._is_sub:
+                    self._emit(f"[dim]{self._prefix}{clean_content}[/dim]")
+                else:
+                    console.print(clean_content)
+                final_text = clean_content
+
+            if not tool_calls:
+                return final_text
+
+            for tc in tool_calls:
+                self._run_tool_call(tc)
+
+        self._emit(f"[red]{self._prefix}Reached max tool-call steps.[/red]")
+        return final_text or "(stopped: reached max steps)"
+
+    def _run_tool_call(self, tc: Any) -> None:
+        name = tc.function.name
+        try:
+            args = json.loads(tc.function.arguments or "{}")
+        except json.JSONDecodeError:
+            args = None
+            result = f"Error: could not parse arguments for {name}: {tc.function.arguments!r}"
+
+        if args is None:
+            pass  # parse error already captured above
+        elif self.allowed_tools is not None and name not in self.allowed_tools:
+            result = f"Tool '{name}' is not permitted for this sub-agent (allowed: {', '.join(self.allowed_tools)})."
+            self._emit(f"[dim]{self._prefix}✗ {name} (not permitted)[/dim]")
+        else:
+            self._emit(f"[dim]{self._prefix}→ {name}({_brief_args(args)})[/dim]")
+            pre = self.core.hooks.run("PreToolUse", tool_name=name, payload={"tool": name, "args": args})
+            if pre.blocked:
+                result = f"Blocked by a PreToolUse hook: {pre.output or 'no reason given'}"
+            else:
+                result = self.core.registry.execute(name, args)
+                post = self.core.hooks.run(
+                    "PostToolUse", tool_name=name, payload={"tool": name, "args": args, "result": result[:2000]}
+                )
+                if post.output:
+                    result = f"{result}\n\n[PostToolUse hook]\n{post.output}"
+
+        self.messages.append(
+            {"role": "tool", "tool_call_id": tc.id, "name": name, "content": result}
+        )
+
+
+class Agent:
+    """Interactive session and shared services."""
+
+    def __init__(self, config: Config, console: Console | None = None):
+        self.config = config
+        self.console = console or Console()
+        self.workspace = Path(config.workspace).expanduser().resolve()
+
+        # Skills / commands / named-agents load from a GLOBAL layer (~/.loca/...,
+        # applies in every workspace) and a PROJECT layer (workspace-relative);
+        # project entries override global ones by name — like Claude Code's
+        # ~/.claude + ./.claude split. Project memory is handled in memory.py.
+        loca_home = Path.home() / ".loca"
+
+        def _layers(rel: str, global_sub: str) -> list[Path]:
+            project = Path(rel)
+            if not project.is_absolute():
+                project = self.workspace / project
+            return [loca_home / global_sub, project]
+
+        self.skills = SkillManager(_layers(config.skills_dir, "skills"))
+        self.commands = CommandManager(_layers(config.commands_dir, "commands"))
+        self.agentdefs = AgentDefManager(_layers(config.agents_dir, "agents"))
+        self.hooks = HookManager(config.hooks, self.console, self.workspace)
+        self.background = BackgroundManager(self.workspace)
+
+        self.permissions = PermissionManager(config, self.console, self.workspace)
+        self.models = ModelRegistry(config)
+        self.llama = LlamaServerManager(config, self.console)
+        self.models.server_manager = self.llama  # used for tiers that set `gguf`
+        self.router = Router(config, self.models, self.console)
+        self.plan_mode = config.plan_mode
+        self.todos: list[dict[str, str]] = []  # lightweight task checklist
+        self.usage = {"requests": 0, "prompt_chars": 0, "completion_chars": 0}
+        # Shared across runners: serializes console/prompt I/O when sub-agents
+        # run in parallel, and tracks the current runner per thread (for depth).
+        self.io_lock = threading.RLock()
+        self._tls = threading.local()
+        self.permissions.io_lock = self.io_lock
+
+        ctx = ToolContext(
+            config=config,
+            console=self.console,
+            permissions=self.permissions,
+            workspace=self.workspace,
+            skills=self.skills,
+        )
+        self.registry = build_registry(ctx)
+        ctx.core = self  # let spawn_agent / set_model reach back into the session
+
+        # Connect external MCP servers and fold their tools into the registry.
+        self.mcp = MCPManager(config.mcp_servers, self.console)
+        for tool in self.mcp.start_all():
+            self.registry.add(tool)
+
+        self.main = AgentRunner(self, tier=self.models.default_tier(), system=self._system())
+
+    # -- prompts / session management -----------------------------------
+    def _system(self) -> str:
+        return build_system_prompt(
+            self.config, self.skills, self.workspace, self.models, self.plan_mode, self.agentdefs
+        )
+
+    def refresh_system(self) -> None:
+        """Rewrite the live system prompt to reflect current plan/effort/etc."""
+        self.main.messages[0] = {"role": "system", "content": self._system()}
+
+    def step_scale(self) -> float:
+        return EFFORT_PROFILES[self.config.effort]["step_scale"]
+
+    # -- usage / context meter ------------------------------------------
+    def record_usage(self, window: list[dict[str, Any]], completion: str | None) -> None:
+        prompt_chars = 0
+        for m in window:
+            prompt_chars += len(_content_text(m.get("content")))
+            for tc in m.get("tool_calls") or []:
+                prompt_chars += len(tc.get("function", {}).get("arguments", "") or "")
+        self.usage["requests"] += 1
+        self.usage["prompt_chars"] += prompt_chars
+        self.usage["completion_chars"] += len(completion or "")
+
+    def context_report(self) -> str:
+        ctx = self.context_chars()
+        budget = max(1, self.config.max_context_chars)
+        pct = 100 * ctx / budget
+        total_tok = (self.usage["prompt_chars"] + self.usage["completion_chars"]) // 4
+        return (
+            f"Context window: {ctx:,}/{budget:,} chars (~{ctx // 4:,} tokens, {pct:.0f}% of budget)\n"
+            f"This session: {self.usage['requests']} model requests, "
+            f"~{total_tok:,} tokens processed (estimated; local models are free)"
+        )
+
+    def status_line(self) -> str:
+        ctx = self.context_chars()
+        budget = max(1, self.config.max_context_chars)
+        pct = 100 * ctx / budget
+        return (
+            f"tier={self.main.tier} · effort={self.config.effort} · "
+            f"ctx {ctx // 1000}k/{budget // 1000}k ({pct:.0f}%) · {self.usage['requests']} reqs"
+        )
+
+    def set_plan_mode(self, on: bool) -> None:
+        self.plan_mode = on
+        self.permissions.plan_mode = on
+        self.refresh_system()
+
+    def set_effort(self, level: str) -> None:
+        from .config import VALID_EFFORT
+
+        if level not in VALID_EFFORT:
+            raise ValueError(f"effort must be one of {VALID_EFFORT}")
+        self.config.effort = level
+        self.refresh_system()
+
+    def use_local_model(self, lm, tier: str | None = None) -> str:
+        """Point a tier at a discovered local .gguf and (re)load it on next use.
+
+        Updates the tier's gguf path and sampling profile, stops any managed
+        llama-server already running for it, and drops the cached client so the
+        next request spawns a fresh server for the new model.
+        """
+        tier = tier or self.models.default_tier()
+        spec = self.models.spec(tier)
+        spec.gguf = str(lm.path)
+        spec.model = ""  # let the server report the model id
+        prof = lm.profile()
+        spec.temperature = prof.get("temperature")
+        spec.top_p = prof.get("top_p")
+        spec.top_k = prof.get("top_k")
+        spec.min_p = prof.get("min_p")
+        spec.repeat_penalty = prof.get("repeat_penalty")
+        if not spec.ctx:
+            spec.ctx = 32768
+        self.llama.stop(tier)
+        self.models._clients.pop(tier, None)
+        self.main.tier = tier
+        return tier
+
+    @property
+    def messages(self) -> list[dict[str, Any]]:
+        return self.main.messages
+
+    def clear(self) -> None:
+        """Forget the conversation but keep the (refreshed) system prompt."""
+        self.skills.reload()
+        self.commands.reload()
+        self.agentdefs.reload()
+        self.todos = []
+        self.main.tier = self.models.default_tier()
+        self.main.reset_system(self._system())
+
+    # -- context compaction ---------------------------------------------
+    def context_chars(self) -> int:
+        total = 0
+        for m in self.main.messages:
+            total += len(_content_text(m.get("content")))
+            for tc in m.get("tool_calls") or []:
+                total += len(tc.get("function", {}).get("arguments", "") or "")
+        return total
+
+    def maybe_compact(self) -> None:
+        if self.context_chars() > self.config.max_context_chars:
+            self.compact()
+
+    def compact(self) -> str:
+        """Summarize older turns into a single note, preserving recent ones."""
+        msgs = self.main.messages
+        keep = max(0, self.config.compact_keep_recent)
+        if len(msgs) <= keep + 1:
+            return "Nothing to compact yet."
+        system = msgs[0]
+        head = msgs[1:-keep] if keep else msgs[1:]
+        tail = msgs[-keep:] if keep else []
+        if not head:
+            return "Nothing to compact yet."
+        # Don't leave an orphaned tool result at the start of the kept tail.
+        while tail and tail[0].get("role") == "tool":
+            tail = tail[1:]
+
+        summary = self._summarize(_render_transcript(head))
+        note = {
+            "role": "user",
+            "content": "[Summary of earlier conversation, compacted to save context]\n" + summary,
+        }
+        self.main.messages = [system, note] + tail
+        self.console.print(f"[dim](compacted {len(head)} earlier messages into a summary)[/dim]")
+        return f"Compacted {len(head)} messages into a summary."
+
+    def _summarize(self, transcript: str) -> str:
+        tier = self.models.cheapest() if len(self.models.tiers()) > 1 else self.models.default_tier()
+        prompt = (
+            "Summarize this conversation between a user and an AI coding agent. "
+            "Preserve the user's goals, decisions made, key facts and file paths "
+            "discovered, changes applied, and any unfinished tasks. Be concise but "
+            "complete. Output only the summary."
+        )
+        try:
+            msg = self.models.client(tier).chat(
+                [
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": transcript[: self.config.max_context_chars]},
+                ]
+            )
+            clean, _ = strip_reasoning(msg.content)
+            return clean or "(summary unavailable)"
+        except Exception as exc:
+            return f"(summary unavailable: {exc})"
+
+    # -- turns -----------------------------------------------------------
+    def run_turn(self, user_input: str | list) -> str:
+        self.maybe_compact()
+        text = _content_text(user_input)
+        submit = self.hooks.run("UserPromptSubmit", payload={"prompt": text})
+        if submit.output:
+            note = f"\n\n[context from UserPromptSubmit hook]\n{submit.output}"
+            if isinstance(user_input, list):
+                user_input = [*user_input, {"type": "text", "text": note}]
+            else:
+                user_input = f"{user_input}{note}"
+        # A turn with an image goes to the vision tier (if configured); otherwise route by task.
+        if _has_image(user_input) and self.config.vision_tier and self.models.has_tier(self.config.vision_tier):
+            tier = self.config.vision_tier
+            self.main.tier = tier
+            self.console.print(f"[dim](image → vision tier '{tier}')[/dim]")
+        else:
+            tier = self.router.choose_tier(text)
+            self.main.tier = tier
+            if self.config.routing_mode == "auto" and len(self.models.tiers()) > 1:
+                self.console.print(f"[dim](routing → {tier})[/dim]")
+        result = self.main.run(user_input)
+        self.hooks.run("Stop", payload={"final": result[:2000]})
+        return result
+
+    # -- sub-agents ------------------------------------------------------
+    def current_depth(self) -> int:
+        """Nesting depth of the runner executing on this thread (0 = main)."""
+        runner = getattr(self._tls, "runner", None)
+        return runner.depth if runner is not None else 0
+
+    def run_subagent(
+        self, task: str, tier: str | None = None, context: str | None = None, agent: str | None = None
+    ) -> str:
+        """Run one sub-agent synchronously."""
+        depth = self.current_depth() + 1
+        if depth > self.config.max_subagent_depth:
+            return (
+                "Error: maximum sub-agent nesting depth reached. "
+                "Complete this subtask directly instead of spawning another agent."
+            )
+        return self._run_one(task, tier, context, depth, tag=None, agent=agent)
+
+    def run_subagents(self, tasks: list[dict[str, Any]]) -> str:
+        """Run several sub-agents concurrently and return their combined results."""
+        if not tasks:
+            return "Error: 'tasks' must be a non-empty list."
+        depth = self.current_depth() + 1
+        if depth > self.config.max_subagent_depth:
+            return (
+                "Error: maximum sub-agent nesting depth reached. "
+                "Complete these subtasks directly instead of spawning more agents."
+            )
+        if len(tasks) == 1:
+            spec = tasks[0]
+            return self._run_one(
+                spec.get("task", ""), spec.get("tier") or None, spec.get("context"),
+                depth, tag="A1", agent=spec.get("agent"),
+            )
+
+        # Resolve + pre-warm a client per distinct tier so lazy creation doesn't
+        # race across worker threads.
+        for spec in tasks:
+            t = spec.get("tier") or self.router.choose_tier(spec.get("task", ""))
+            if not self.models.has_tier(t):
+                t = self.models.default_tier()
+            self.models.client(t)
+
+        n = len(tasks)
+        workers = min(n, max(1, self.config.max_parallel_agents))
+        with self.io_lock:
+            self.console.print(
+                f"[magenta]{'  ' * (depth - 1)}∟ spawning {n} parallel sub-agents "
+                f"(up to {workers} at once)[/magenta]"
+            )
+
+        results: list[str] = [""] * n
+
+        def work(index: int, spec: dict[str, Any]) -> tuple[int, str]:
+            res = self._run_one(
+                spec.get("task", ""),
+                spec.get("tier") or None,
+                spec.get("context"),
+                depth,
+                tag=f"A{index + 1}",
+                agent=spec.get("agent"),
+            )
+            return index, res
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(work, i, spec) for i, spec in enumerate(tasks)]
+            for fut in concurrent.futures.as_completed(futures):
+                i, res = fut.result()
+                results[i] = res
+
+        blocks = []
+        for i, spec in enumerate(tasks):
+            title = spec.get("task", "")[:80]
+            blocks.append(f"=== Sub-agent A{i + 1} (task: {title}) ===\n{results[i]}")
+        return "\n\n".join(blocks)
+
+    def _run_one(
+        self, task: str, tier: str | None, context: str | None, depth: int,
+        tag: str | None, agent: str | None = None,
+    ) -> str:
+        adef = self.agentdefs.get(agent) if agent else None
+        if agent and adef is None:
+            return f"Error: no named agent '{agent}'. Available: {', '.join(d.name for d in self.agentdefs.all()) or '(none)'}"
+
+        chosen = tier or (adef.tier if adef and adef.tier else None) or self.router.choose_tier(task)
+        if not self.models.has_tier(chosen):
+            chosen = self.models.default_tier()
+        if adef is not None:
+            system = build_named_subagent_prompt(adef, self.skills, self.workspace, chosen)
+            allowed = adef.tools
+        else:
+            system = build_subagent_prompt(self.config, self.skills, self.workspace, chosen)
+            allowed = None
+
+        indent = "  " * (depth - 1)
+        who = f" {tag}" if tag else ""
+        who += f" '{agent}'" if agent else ""
+        with self.io_lock:
+            self.console.print(
+                f"[magenta]{indent}∟ sub-agent{who} (tier: {chosen}):[/magenta] {task[:100]}"
+            )
+        runner = AgentRunner(
+            self,
+            tier=chosen,
+            system=system,
+            label=f"sub:{chosen}",
+            depth=depth,
+            tag=tag,
+            allowed_tools=allowed,
+        )
+        prompt = task
+        if context:
+            prompt = f"Context from the main agent:\n{context}\n\nYour task:\n{task}"
+        result = runner.run(prompt)
+        with self.io_lock:
+            self.console.print(f"[magenta]{indent}∟ sub-agent{who} done[/magenta]")
+        return result
+
+
+def _content_text(content: Any) -> str:
+    """Extract the text from a message's content (string or multimodal list)."""
+    if isinstance(content, list):
+        return " ".join(
+            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+        )
+    return content or ""
+
+
+def _has_image(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(p, dict) and p.get("type") == "image_url" for p in content
+    )
+
+
+def _render_transcript(messages: list[dict[str, Any]]) -> str:
+    """Flatten messages into a plain-text transcript for summarization."""
+    lines = []
+    for m in messages:
+        role = m.get("role", "?")
+        content = _content_text(m.get("content")).strip()
+        if role == "assistant" and m.get("tool_calls"):
+            names = ", ".join(tc["function"]["name"] for tc in m["tool_calls"])
+            lines.append(f"assistant: {content} [called: {names}]")
+        elif role == "tool":
+            lines.append(f"tool[{m.get('name', '?')}]: {content[:500]}")
+        else:
+            lines.append(f"{role}: {content}")
+    return "\n".join(lines)
+
+
+def _brief_args(args: dict[str, Any]) -> str:
+    """Compact one-line rendering of tool args for the activity log."""
+    pieces = []
+    for key, value in args.items():
+        text = str(value).replace("\n", " ")
+        if len(text) > 60:
+            text = text[:57] + "..."
+        pieces.append(f"{key}={text}")
+    return ", ".join(pieces)

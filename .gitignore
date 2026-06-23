@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+local-agent/.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Loca local config / state. Models, sessions, and global config live in ~/.loca
+# by default; this also ignores them if a user points models_dir into the repo.
+loca.toml
+models/
+*.gguf
+
+# OS
+.DS_Store

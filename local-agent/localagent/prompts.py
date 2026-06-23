@@ -1,0 +1,146 @@
+"""System prompt construction."""
+
+from __future__ import annotations
+
+import platform
+from pathlib import Path
+
+from .config import Config, EFFORT_PROFILES
+from .llm import ModelRegistry
+from .skills import SkillManager
+
+PLAN_MODE_PROMPT = """\
+PLAN MODE IS ACTIVE — you are READ-ONLY.
+- Do NOT modify files (write_file/edit_file are blocked) or run state-changing \
+shell commands (only read-only inspection runs).
+- Investigate the task with read-only tools (and sub-agents if helpful), then \
+produce a concise, step-by-step implementation plan.
+- When the plan is ready, call the present_plan tool with it and STOP. The user \
+will approve before any changes are made. Do not try to implement anything yet.
+"""
+
+BASE_PROMPT = """\
+You are Loca, a local coding and automation agent running on the user's Mac. \
+You behave like an expert pair-programmer with direct access to the machine. \
+You are driven by a locally-hosted model, so be efficient and decisive.
+
+Core principles:
+- You have TOOLS. Use them to gather facts instead of guessing. Read files \
+before editing them. Verify results (run the code, run the tests) rather than \
+assuming success.
+- Prefer the run_shell tool for any command-line work (git, builds, package \
+managers, searching with grep/rg/find, running scripts).
+- Make the smallest change that solves the task. Match surrounding code style.
+- When you use edit_file, old_string must match the file exactly. Read the file \
+first to copy the exact text.
+- A separate permission layer may ask the user to approve shell commands or \
+file writes. If an action is denied, adapt — do not retry the same thing.
+- When the task is complete, stop calling tools and give a short, plain summary \
+of what you did. Don't narrate every step while working.
+
+Skills: you can pull in extra, task-specific instructions on demand. When a task \
+matches one of the skills listed below, call load_skill with its name and follow \
+the instructions it returns.
+"""
+
+MODELS_PROMPT = """\
+Models & sub-agents:
+- You can delegate a focused subtask to a sub-agent with the spawn_agent tool. \
+The sub-agent has the same tools but a clean context and returns a summary. Use \
+it to isolate large/independent chunks of work, or to run a cheaper model on a \
+simple part of a bigger task.
+- To do several INDEPENDENT subtasks at once, use spawn_agents (plural) to run \
+them in PARALLEL and get all results back together — much faster than spawning \
+one at a time. Only parallelize tasks that don't depend on each other.
+- Multiple model tiers are available (listed below). Heavier reasoning deserves a \
+more powerful tier; simple, mechanical subtasks can go to a cheaper tier. Pick the \
+sub-agent's tier with spawn_agent's `tier` argument when it matters.
+- If the user asks to switch models or change routing (e.g. "use the small model", \
+"auto-pick models"), call the set_model tool.
+
+Available model tiers:
+"""
+
+
+def build_named_subagent_prompt(adef, skills: SkillManager, workspace: Path, tier: str) -> str:
+    tools_line = (
+        f"You may ONLY use these tools: {', '.join(adef.tools)}.\n" if adef.tools else ""
+    )
+    return (
+        f"You are the '{adef.name}' sub-agent. {adef.description}\n"
+        f"You run on the model tier '{tier}'.\n\n"
+        f"{adef.body}\n\n"
+        f"{tools_line}"
+        "You CANNOT ask the user questions — finish autonomously and return a "
+        "concise, self-contained report of what you found or did.\n"
+        f"Workspace: {workspace}\n"
+        "Skills (load with load_skill):\n" + skills.catalog()
+    )
+
+
+def build_system_prompt(
+    config: Config,
+    skills: SkillManager,
+    workspace: Path,
+    models: ModelRegistry,
+    plan_mode: bool = False,
+    agentdefs=None,
+) -> str:
+    parts = [BASE_PROMPT]
+
+    if plan_mode:
+        parts.append("\n" + PLAN_MODE_PROMPT)
+
+    parts.append(
+        "\nEnvironment:\n"
+        f"- Platform: {platform.system()} {platform.machine()}\n"
+        f"- Workspace (current working directory): {workspace}\n"
+        f"- Permission mode: {config.permission_mode}\n"
+        f"- Routing mode: {config.routing_mode}\n"
+        f"- Effort level: {config.effort} — {EFFORT_PROFILES[config.effort]['instruction']}\n"
+    )
+
+    parts.append("\n" + MODELS_PROMPT + models.describe())
+
+    if agentdefs is not None and agentdefs.all():
+        parts.append(
+            "\nNamed sub-agents (delegate via spawn_agent's `agent` argument):\n"
+            + agentdefs.catalog()
+        )
+
+    parts.append("\nAvailable skills:\n" + skills.catalog())
+
+    memory = _load_memory(config, workspace)
+    if memory:
+        parts.append(
+            "\nProject memory (persistent notes from " f"{config.memory_file}):\n" + memory
+        )
+
+    return "\n".join(parts)
+
+
+def build_subagent_prompt(
+    config: Config, skills: SkillManager, workspace: Path, tier: str
+) -> str:
+    return (
+        "You are a Loca sub-agent: a focused worker spawned by the main agent to "
+        "complete one specific task autonomously. You run on the model tier "
+        f"'{tier}'.\n\n"
+        "Rules:\n"
+        "- You CANNOT ask the user questions. Make reasonable assumptions and "
+        "finish the task on your own.\n"
+        "- Use your tools to do real work and verify it. Read before editing.\n"
+        "- The same permission layer applies; if an action is denied, adapt.\n"
+        "- When done, reply with a concise report of what you found or changed "
+        "(facts, file paths, results) — this is the only thing the main agent "
+        "receives back, so make it self-contained.\n\n"
+        f"Environment:\n- Platform: {platform.system()} {platform.machine()}\n"
+        f"- Workspace: {workspace}\n\n"
+        "Available skills (load with load_skill):\n" + skills.catalog()
+    )
+
+
+def _load_memory(config: Config, workspace: Path) -> str:
+    from .memory import load_memory
+
+    return load_memory(workspace, config.memory_file)

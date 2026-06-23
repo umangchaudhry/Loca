@@ -1,0 +1,109 @@
+"""Recover tool calls that a local model emits as plain *text* instead of as
+structured ``tool_calls``.
+
+Small local models are imperfect at the function-calling protocol. A common
+failure (seen with Qwen3-Coder under llama.cpp): the model occasionally drops the
+opening ``<tool_call>`` wrapper, so the server's parser can't recognize the call
+and leaks it into the message content. Rather than let the agent loop stall, we
+detect the well-known text formats and reconstruct the call ourselves.
+
+Supported formats:
+* Qwen/Hermes XML:  ``<tool_call><function=NAME><parameter=KEY>VAL</parameter>…</function></tool_call>``
+  (also the malformed variant missing the ``<tool_call>`` wrapper)
+* Hermes JSON:      ``<tool_call>{"name": "NAME", "arguments": {...}}</tool_call>``
+* Mistral:          ``[TOOL_CALLS][{"name": "NAME", "arguments": {...}}]``
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from types import SimpleNamespace
+from typing import Any
+
+_FUNCTION_RE = re.compile(r"<function\s*=\s*([^>\s]+)\s*>(.*?)</function\s*>", re.DOTALL | re.IGNORECASE)
+_PARAM_RE = re.compile(r"<parameter\s*=\s*([^>\s]+)\s*>(.*?)</parameter\s*>", re.DOTALL | re.IGNORECASE)
+_HERMES_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_MISTRAL_RE = re.compile(r"\[TOOL_CALLS\]\s*(\[.*\]|\{.*\})", re.DOTALL)
+# For stripping leftover wrappers from displayed text.
+_STRIP_RE = re.compile(
+    r"<tool_call>.*?</tool_call>|<function\s*=.*?</function\s*>|\[TOOL_CALLS\].*"
+    r"|</?tool_call>",  # also drop orphan wrapper tags left by a malformed call
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _coerce(value: str) -> Any:
+    """Turn a parameter's text into a JSON value when it clearly is one."""
+    v = value.strip()
+    try:
+        return json.loads(v)  # numbers, booleans, null, arrays, objects, quoted strings
+    except (json.JSONDecodeError, ValueError):
+        return v  # bare string (e.g. a path or command)
+
+
+def _make(name: str, arguments: dict[str, Any], index: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=f"recovered_{index}",
+        type="function",
+        function=SimpleNamespace(name=name, arguments=json.dumps(arguments)),
+    )
+
+
+def recover_tool_calls(content: str) -> list[SimpleNamespace]:
+    """Parse tool calls out of a model's text output. Returns [] if none found.
+
+    Result objects mimic the OpenAI SDK shape (``.id`` / ``.function.name`` /
+    ``.function.arguments``) so the agent loop can treat them like native calls.
+    """
+    if not content:
+        return []
+    calls: list[SimpleNamespace] = []
+
+    # 1) Qwen/Hermes XML: <function=NAME>…<parameter=KEY>VAL</parameter>…</function>
+    for name, body in _FUNCTION_RE.findall(content):
+        args = {key.strip(): _coerce(val) for key, val in _PARAM_RE.findall(body)}
+        calls.append(_make(name.strip(), args, len(calls)))
+    if calls:
+        return calls
+
+    # 2) Hermes JSON inside <tool_call>{...}</tool_call>
+    for blob in _HERMES_RE.findall(content):
+        try:
+            obj = json.loads(blob)
+        except json.JSONDecodeError:
+            continue
+        name = obj.get("name") or obj.get("function", {}).get("name")
+        args = obj.get("arguments", obj.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {}
+        if name:
+            calls.append(_make(name, args or {}, len(calls)))
+    if calls:
+        return calls
+
+    # 3) Mistral [TOOL_CALLS][{...}]
+    m = _MISTRAL_RE.search(content)
+    if m:
+        try:
+            payload = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            payload = None
+        for obj in payload if isinstance(payload, list) else ([payload] if payload else []):
+            if isinstance(obj, dict) and obj.get("name"):
+                args = obj.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {}
+                calls.append(_make(obj["name"], args or {}, len(calls)))
+    return calls
+
+
+def strip_tool_call_text(content: str) -> str:
+    """Remove leaked tool-call markup from text meant for display/storage."""
+    return _STRIP_RE.sub("", content or "").strip()
