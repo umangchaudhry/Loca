@@ -1,0 +1,71 @@
+import io
+import sys
+from types import SimpleNamespace
+
+import pytest
+from rich.console import Console
+
+from localagent.config import Config
+from localagent.permissions import PermissionManager
+
+
+@pytest.fixture(autouse=True)
+def _no_tty(monkeypatch):
+    # Force non-interactive so any approval prompt deterministically auto-denies.
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+
+
+def mgr(tmp_path, **kw):
+    cfg = Config(workspace=str(tmp_path), **kw)
+    return PermissionManager(cfg, Console(file=io.StringIO()), tmp_path)
+
+
+def test_auto_mode_allows(tmp_path):
+    assert mgr(tmp_path, permission_mode="auto").gate_shell("rm -rf x")[0] is True
+
+
+def test_ask_mode_denies_without_tty(tmp_path):
+    assert mgr(tmp_path, permission_mode="ask").gate_shell("ls")[0] is False
+
+
+def test_allowlist_runs_allowlisted_only(tmp_path):
+    m = mgr(tmp_path, permission_mode="allowlist")
+    assert m.gate_shell("ls -la")[0] is True
+    assert m.gate_shell("frobnicate --now")[0] is False  # not allowlisted -> prompt -> deny
+
+
+def test_allowlist_blocks_chaining(tmp_path):
+    assert mgr(tmp_path, permission_mode="allowlist").gate_shell("ls; rm -rf /")[0] is False
+
+
+def test_deny_rule_overrides_mode(tmp_path):
+    m = mgr(tmp_path, permission_mode="auto", deny_rules=["run_shell(git push*)"])
+    ok, reason = m.gate_shell("git push origin main")
+    assert ok is False and "deny" in (reason or "").lower()
+
+
+def test_allow_rule_overrides_ask(tmp_path):
+    m = mgr(tmp_path, permission_mode="ask", allow_rules=["run_shell(ls*)"])
+    assert m.gate_shell("ls -la")[0] is True
+
+
+def test_deny_beats_allow(tmp_path):
+    m = mgr(tmp_path, permission_mode="auto",
+            allow_rules=["run_shell(git*)"], deny_rules=["run_shell(git push*)"])
+    assert m.gate_shell("git push")[0] is False
+    assert m.gate_shell("git status")[0] is True
+
+
+def test_read_only_classifier(tmp_path):
+    m = mgr(tmp_path)
+    assert m.is_read_only("ls -la")
+    assert m.is_read_only("git status")
+    assert not m.is_read_only("git push")
+    assert not m.is_read_only("rm x")
+    assert not m.is_read_only("cat a | sh")  # shell chaining is never read-only
+
+
+def test_workspace_sandbox(tmp_path):
+    m = mgr(tmp_path, permission_mode="auto")
+    assert m.gate_path("write_file", tmp_path / "inside.txt", "write")[0] is True
+    assert m.gate_path("write_file", tmp_path.parent / "outside.txt", "write")[0] is False
