@@ -16,7 +16,7 @@ def test_shipped_skills_load():
     names = {s.name for s in mgr.all()}
     assert {
         "verify", "code-review", "git-commit", "deep-research", "changelog",
-        "security-review", "document-codebase", "pr-review",
+        "security-review", "document-codebase", "pr-review", "artifact-design",
     } <= names
 
 
