@@ -145,6 +145,21 @@ Loca works with **zero configuration**. To customize, run `loca --init` for a st
 OpenAI-compatible server (LM Studio, Ollama, …) instead of local files. Full reference in
 the [tech specs](docs/TECH_SPECS.md#configuration-reference).
 
+**Tuning for high effort & long tasks.** The defaults (`max_tokens = 4096`, `max_steps = 25`)
+are sized for interactive coding. For long, multi-step jobs — large research / data-collection
+runs, sweeping refactors — raise them in `loca.toml`:
+
+- **`max_tokens`** caps a single response, **including a reasoning model's thinking**. At
+  `high`/`max` effort a thinking model (e.g. Qwen3.6, gpt-oss) can spend most of the budget
+  reasoning and get cut off before it acts — set `max_tokens = 8192` (or more) for those.
+- **`max_steps`** / **`subagent_max_steps`** cap tool calls per turn; raise them so a long
+  pipeline isn't stopped early. Or keep them low and let **sub-agents** fan the work out —
+  each gets its own step budget and a clean context, which also avoids one long turn
+  compacting away its own earlier results.
+
+They're conservative by design: local inference is slow and smaller models can loop, so the
+caps bound latency and runaway turns. Raising them trades that margin for more autonomy.
+
 ---
 
 ## Troubleshooting
