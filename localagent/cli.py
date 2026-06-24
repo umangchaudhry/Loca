@@ -305,6 +305,7 @@ def _interactive(agent: Agent) -> None:
             content, attached = build_turn_content(line, agent.workspace)
             if attached:
                 console.print(f"[dim](attached: {', '.join(attached)})[/dim]")
+                agent.note_seen_paths(attached)  # attached files count as read
             # Run the turn so Esc interrupts it and Ctrl-C quits.
             repl.run_turn_interruptible(lambda: agent.run_turn(content), console)
             console.print(f"[dim]· {agent.status_line()}[/dim]")

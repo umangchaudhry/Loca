@@ -103,15 +103,23 @@ before anything that changes your machine.** Type `/help` to see all commands.
 - **Switch models** (`/model`, `/models`) — change models mid-conversation, or just say
   "use the small model."
 - **Sub-agents** — Loca spins up focused helpers to handle parts of a task, sometimes in
-  parallel.
-- **Skills** — put reusable instructions in a `skills/<name>/SKILL.md`; Loca loads them
-  when a task matches. (`/skills`)
+  parallel. It ships with three built-in ones — `explore` (read-only code search), `plan`
+  (design an approach), and `general` (do a self-contained chunk end-to-end) — and you can
+  add your own in `.loca/agents/`. (`/agents`)
+- **Skills** — task-specific instructions Loca loads on demand when a task matches. Several
+  ship built-in (code review, security review, verify-a-change, PR review, changelog,
+  document-the-codebase, …); add your own as `skills/<name>/SKILL.md`. (`/skills`)
 - **Memory** — keep project notes and rules in an **`AGENTS.md`** file; Loca reads it every
   session. A global `~/.loca/AGENTS.md` applies everywhere, and a per-project `AGENTS.md`
   adds to it.
 - **Sessions** — `/save` and `/resume` to continue later (or `loca --resume <name>`).
 - **Mention files** — type `@path/to/file` to pull a file (or an image, for vision models)
   into your message.
+- **Reads PDFs & images, not just code** — `read_file` extracts text from PDFs and (with a
+  vision model configured) loads images, so Loca can look at a spec or a screenshot mid-task.
+- **Safe by default** — answers render as Markdown (syntax-highlighted code); Loca retries
+  transient model hiccups instead of dropping the turn; and it won't edit a file it hasn't
+  read first (grounding), so it can't blindly clobber something it only imagined.
 - **More** — built-in web search/fetch, custom `/commands`, lifecycle hooks (e.g.
   auto-format after edits), external tools via MCP, Jupyter notebook editing, and background
   processes.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
@@ -27,6 +27,10 @@ class ToolContext:
     # Back-reference to the owning session (an agent.Agent). Set after the
     # registry is built; used by the sub-agent and model-config tools.
     core: Any = None
+    # Files the model has actually read (or had attached) this session. Used to
+    # ground edits: a write/edit to a file not in here is refused so the model
+    # can't blindly change a file it never looked at. Shared across the session.
+    seen_files: set[str] = field(default_factory=set)
 
     def resolve(self, path: str) -> Path:
         """Resolve a (possibly relative) path against the workspace."""
@@ -34,6 +38,18 @@ class ToolContext:
         if not p.is_absolute():
             p = self.workspace / p
         return p
+
+    def seen_key(self, path: Path) -> str:
+        try:
+            return str(path.resolve())
+        except OSError:
+            return str(path)
+
+    def mark_seen(self, path: Path) -> None:
+        self.seen_files.add(self.seen_key(path))
+
+    def is_seen(self, path: Path) -> bool:
+        return self.seen_key(path) in self.seen_files
 
     def truncate(self, text: str) -> str:
         limit = self.config.max_output_chars

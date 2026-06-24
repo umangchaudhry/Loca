@@ -10,3 +10,6 @@ beautifulsoup4>=4.12.0
 # Optional: robust web_search / deep_research backend (real snippets, less
 # fragile than HTML scraping). Loca falls back to scraping if it's absent.
 ddgs>=6.0.0
+# Optional: let read_file extract text from PDFs. Without it, reading a .pdf
+# returns a hint to install this.
+pypdf>=4.0.0

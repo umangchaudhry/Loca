@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import difflib
 import shutil
 from pathlib import Path
@@ -10,6 +11,29 @@ from typing import Any
 from rich.text import Text
 
 from .base import Tool, ToolContext
+
+# Image types Loca can hand to a vision-capable model (same set as @mentions).
+_IMAGE_MIME = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+}
+
+
+def _human_size(num: int) -> str:
+    size = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f}{unit}" if unit == "B" else f"{size:.1f}{unit}"
+        size /= 1024
+    return f"{size:.1f}GB"
+
+
+def _read_first_msg(path: Path) -> str:
+    return (
+        f"Blocked: read {path} before editing it. Call read_file on it first so your "
+        "change is grounded in the file's actual current contents, then retry. (Disable "
+        "this guard with require_read_before_edit = false if you must.)"
+    )
 
 
 def _show_diff(ctx: ToolContext, path: Path, old: str, new: str, max_lines: int = 200) -> None:
@@ -43,6 +67,11 @@ def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args["path"])
     if not path.is_file():
         return f"Error: no such file: {path}"
+    suffix = path.suffix.lower()
+    if suffix in _IMAGE_MIME:
+        return _read_image(path, ctx, suffix)
+    if suffix == ".pdf":
+        return _read_pdf(path, ctx)
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     start = max(1, int(args.get("start_line", 1)))
@@ -50,7 +79,78 @@ def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     end = len(lines) if end is None else int(end)
     selected = lines[start - 1 : end]
     numbered = "\n".join(f"{i:>6}\t{ln}" for i, ln in enumerate(selected, start=start))
+    ctx.mark_seen(path)
     return ctx.truncate(numbered or "(file is empty)")
+
+
+def _vision_destination(ctx: ToolContext, current_tier: str) -> str | None:
+    """The tier that can view images: a configured `vision_tier`, or the current
+    tier if it's a local vision model (has an `mmproj`). None if neither applies."""
+    core = ctx.core
+    if core is None:
+        return None
+    models = core.models
+    vt = ctx.config.vision_tier
+    if vt and models.has_tier(vt):
+        return vt
+    try:
+        spec = models.spec(current_tier)
+    except Exception:
+        return None
+    return current_tier if getattr(spec, "mmproj", "") else None
+
+
+def _read_image(path: Path, ctx: ToolContext, suffix: str) -> str:
+    """Load an image into the conversation so a vision model can see it. Routes to
+    the vision tier when needed; if no vision model is available, says so plainly."""
+    size = _human_size(path.stat().st_size)
+    core = ctx.core
+    runner = getattr(core._tls, "runner", None) if core is not None else None
+    current_tier = runner.tier if runner is not None else (core.models.default_tier() if core else "")
+    dest = _vision_destination(ctx, current_tier)
+    if dest is None:
+        return (
+            f"{path} is an image ({suffix.lstrip('.')}, {size}), which needs a "
+            "vision-capable model to view. None is configured — set a tier's `mmproj` "
+            "(local) or a `vision_tier` in loca.toml. Not loaded."
+        )
+    if runner is None:
+        return f"{path} is an image ({size}); no active session to display it in."
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    part = {"type": "image_url", "image_url": {"url": f"data:{_IMAGE_MIME[suffix]};base64,{b64}"}}
+    switch = dest if dest != current_tier else None
+    core.note_image(part, switch)
+    ctx.mark_seen(path)
+    extra = f" Routing to vision tier '{dest}' to view it." if switch else ""
+    return f"Loaded image {path} ({size}) — shown below for you to view.{extra}"
+
+
+def _read_pdf(path: Path, ctx: ToolContext) -> str:
+    """Extract a PDF's text, page by page. Needs an optional PDF library."""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        try:
+            from PyPDF2 import PdfReader  # older package name
+        except ImportError:
+            return (
+                f"{path} is a PDF, but no PDF library is installed. Run "
+                "`pip install pypdf` to read PDFs, or convert it to text first."
+            )
+    try:
+        reader = PdfReader(str(path))
+    except Exception as exc:
+        return f"Error reading PDF {path}: {type(exc).__name__}: {exc}"
+    pages = reader.pages
+    blocks = [f"PDF {path} — {len(pages)} page(s)"]
+    for i, page in enumerate(pages, start=1):
+        try:
+            text = (page.extract_text() or "").strip()
+        except Exception as exc:
+            text = f"(could not extract page {i}: {exc})"
+        blocks.append(f"--- page {i} ---\n{text or '(no extractable text)'}")
+    ctx.mark_seen(path)
+    return ctx.truncate("\n\n".join(blocks))
 
 
 _PLAN_BLOCK = (
@@ -65,6 +165,10 @@ def _write_file(args: dict[str, Any], ctx: ToolContext) -> str:
         return _PLAN_BLOCK
     path = ctx.resolve(args["path"])
     content = args["content"]
+    # Overwriting an existing file you never read can clobber content you only
+    # imagined. Require a prior read first (new files are fine).
+    if path.is_file() and ctx.config.require_read_before_edit and not ctx.is_seen(path):
+        return _read_first_msg(path)
     action = "Overwrite" if path.exists() else "Create"
     old = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
     _show_diff(ctx, path, old, content)
@@ -73,6 +177,7 @@ def _write_file(args: dict[str, Any], ctx: ToolContext) -> str:
         return reason or "Denied: file was not written."
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+    ctx.mark_seen(path)  # the model now knows this file's contents
     return f"Wrote {len(content)} chars to {path}"
 
 
@@ -82,6 +187,8 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args["path"])
     if not path.is_file():
         return f"Error: no such file: {path}"
+    if ctx.config.require_read_before_edit and not ctx.is_seen(path):
+        return _read_first_msg(path)
     old = args["old_string"]
     new = args["new_string"]
     text = path.read_text(encoding="utf-8")
@@ -99,6 +206,7 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     if not ok:
         return reason or "Denied: file was not edited."
     path.write_text(new_text, encoding="utf-8")
+    ctx.mark_seen(path)
     return f"Edited {path} ({count} replacement(s))"
 
 

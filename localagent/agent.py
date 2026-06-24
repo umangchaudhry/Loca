@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.markdown import Markdown
 
 from .agentdefs import AgentDefManager
 from .background import BackgroundManager
@@ -55,6 +56,10 @@ class AgentRunner:
         self.tag = tag  # short id for parallel sub-agents, e.g. "A1"
         self.allowed_tools = allowed_tools  # None => all tools
         self.messages: list[dict[str, Any]] = []
+        # Media loaded by tools mid-step (e.g. read_file on an image), drained into
+        # the conversation after the step's tool calls so message order stays valid.
+        self.pending_images: list[dict[str, Any]] = []
+        self.pending_vision_tier: str | None = None
         self.reset_system(system)
 
     @property
@@ -107,6 +112,11 @@ class AgentRunner:
         max_steps = max(1, int(round(base * self.core.step_scale())))
         # Stream only the main agent's output; sub-agent output is dimmed/summarized.
         streaming = self.core.config.stream and not self._is_sub
+        # Render the final answer as Markdown (code highlighting, lists, headings).
+        # When doing so we don't print content tokens raw mid-stream — we render the
+        # whole message once at the end; reasoning still streams live (dimmed).
+        render_markdown = self.core.config.render_markdown and not self._is_sub
+        stream_content_live = streaming and not render_markdown
         final_text = ""
 
         show_reasoning = self.core.config.show_reasoning
@@ -146,7 +156,7 @@ class AgentRunner:
                         if is_reason:
                             if show_reasoning:
                                 console.print(text, end="", style="dim", markup=False, highlight=False)
-                        else:
+                        elif stream_content_live:  # else: rendered as Markdown at the end
                             console.print(text, end="", markup=False, highlight=False)
 
             window = self._window()
@@ -170,9 +180,9 @@ class AgentRunner:
                 for text, is_reason in rf.flush():
                     if is_reason and show_reasoning:
                         console.print(text, end="", style="dim", markup=False, highlight=False)
-                    elif not is_reason:
+                    elif not is_reason and stream_content_live:
                         console.print(text, end="", markup=False, highlight=False)
-                if message.content:
+                if stream_content_live and message.content:
                     console.print()  # newline after the streamed text
 
             # Keep reasoning out of the stored conversation (saves context).
@@ -203,10 +213,14 @@ class AgentRunner:
             self.messages.append(assistant_msg)
 
             if clean_content:
-                if streaming:
-                    pass  # already printed live via on_text
-                elif self._is_sub:
+                if self._is_sub:
                     self._emit(f"[dim]{self._prefix}{clean_content}[/dim]")
+                elif render_markdown:
+                    if streaming:
+                        console.print()  # close any dangling streamed reasoning line
+                    console.print(Markdown(clean_content))
+                elif streaming:
+                    pass  # already printed live via on_text
                 else:
                     console.print(clean_content)
                 final_text = clean_content
@@ -216,6 +230,7 @@ class AgentRunner:
 
             for tc in tool_calls:
                 self._run_tool_call(tc)
+            self._drain_pending_media()
 
         self._emit(f"[red]{self._prefix}Reached max tool-call steps.[/red]")
         return final_text or "(stopped: reached max steps)"
@@ -250,6 +265,23 @@ class AgentRunner:
             {"role": "tool", "tool_call_id": tc.id, "name": name, "content": result}
         )
 
+    def _drain_pending_media(self) -> None:
+        """After a step's tool calls, fold in any media a tool loaded (e.g. an image
+        read by read_file). Done here — not inside the tool — so all tool results
+        for the step are appended first and message ordering stays valid."""
+        if self.pending_vision_tier:
+            self.tier = self.pending_vision_tier  # subsequent steps run on the vision tier
+            self.pending_vision_tier = None
+        if self.pending_images:
+            parts = self.pending_images
+            self.pending_images = []
+            self.messages.append(
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "[Image(s) loaded via read_file:]"}, *parts],
+                }
+            )
+
 
 class Agent:
     """Interactive session and shared services."""
@@ -264,16 +296,22 @@ class Agent:
         # project entries override global ones by name (a global layer under
         # ~/.loca plus a per-project layer). Project memory is handled in memory.py.
         loca_home = Path.home() / ".loca"
+        # Built-in skills/agents ship inside the package so they're available in every
+        # workspace (not just the Loca repo). They're the lowest-priority layer:
+        # a global (~/.loca) or project file with the same name overrides them.
+        builtins = Path(__file__).resolve().parent / "builtins"
 
-        def _layers(rel: str, global_sub: str) -> list[Path]:
+        def _layers(rel: str, global_sub: str, builtin_sub: str | None = None) -> list[Path]:
             project = Path(rel)
             if not project.is_absolute():
                 project = self.workspace / project
-            return [loca_home / global_sub, project]
+            layers = [builtins / builtin_sub] if builtin_sub else []
+            layers += [loca_home / global_sub, project]
+            return layers
 
-        self.skills = SkillManager(_layers(config.skills_dir, "skills"))
+        self.skills = SkillManager(_layers(config.skills_dir, "skills", "skills"))
         self.commands = CommandManager(_layers(config.commands_dir, "commands"))
-        self.agentdefs = AgentDefManager(_layers(config.agents_dir, "agents"))
+        self.agentdefs = AgentDefManager(_layers(config.agents_dir, "agents", "agents"))
         self.hooks = HookManager(config.hooks, self.console, self.workspace)
         self.background = BackgroundManager(self.workspace)
 
@@ -499,6 +537,27 @@ class Agent:
         """Nesting depth of the runner executing on this thread (0 = main)."""
         runner = getattr(self._tls, "runner", None)
         return runner.depth if runner is not None else 0
+
+    def note_image(self, part: dict[str, Any], vision_tier: str | None = None) -> None:
+        """Queue an image (an OpenAI image_url part) loaded by a tool onto the
+        runner executing on this thread; the runner folds it into the conversation
+        after the current step. ``vision_tier`` requests a switch to a vision model."""
+        runner = getattr(self._tls, "runner", None)
+        if runner is None:
+            return
+        runner.pending_images.append(part)
+        if vision_tier:
+            runner.pending_vision_tier = vision_tier
+
+    def note_seen_paths(self, tokens: list[str]) -> None:
+        """Mark files as 'read' for the read-before-edit guard — used for files the
+        user attached via @mention (the model has their contents without a read_file)."""
+        ctx = self.registry.ctx
+        for token in tokens:
+            p = Path(token).expanduser()
+            if not p.is_absolute():
+                p = self.workspace / token
+            ctx.mark_seen(p)
 
     def run_subagent(
         self, task: str, tier: str | None = None, context: str | None = None, agent: str | None = None

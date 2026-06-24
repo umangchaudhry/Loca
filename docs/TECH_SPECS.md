@@ -1,7 +1,7 @@
 # Loca — Technical Specifications
 
 How Loca works under the hood, for people who want to understand or extend it. It's a
-small, deliberately readable Python codebase (~3,800 lines) — you can read every file.
+small, deliberately readable Python codebase (~6,000 lines) — you can read every file.
 
 For day-to-day usage see the [README](../README.md); for findings and contributor notes
 see [DEVELOPMENT.md](DEVELOPMENT.md).
@@ -60,6 +60,7 @@ localagent/
   background.py   background process manager
   reasoning.py    strip/stream <think> reasoning blocks
   tools/          file, search, shell, web, agents, background, notebook, skills tools
+  builtins/       shipped skills (skills/) + named agents (agents/), available everywhere
 ```
 
 ---
@@ -149,6 +150,14 @@ call so the agent loop keeps working. The agent loop calls it whenever a respons
 structured tool calls but its text looks like one. (See [DEVELOPMENT.md](DEVELOPMENT.md) for
 why this matters.)
 
+### Resilience (retries)
+
+A local `llama-server` blip shouldn't end a turn. `llm.LLMClient` retries transient failures
+— connection errors, timeouts, 5xx, rate limits — with exponential backoff (`max_retries`,
+`retry_base_delay`); a genuine bad request (4xx) is surfaced immediately, not retried. For
+streamed responses it only retries failures that happen *before* any token is shown, so the
+user never sees duplicated output once a stream has started.
+
 ---
 
 ## Apple Silicon memory math
@@ -214,6 +223,25 @@ approve.
 
 ---
 
+## Reading files, grounding & output
+
+- **Multimodal `read_file`** (`tools/files.py`): a text file returns line-numbered content; a
+  PDF is run through `pypdf` (optional dep) and returned as page-by-page text; an image is
+  base64-loaded and folded into the conversation as a follow-up user turn so a vision model
+  can see it — auto-routing to `vision_tier` when the active model can't view images, or
+  saying so plainly when none is configured. The image is drained into the messages *after*
+  the step's tool results (in `AgentRunner._drain_pending_media`) so message order stays valid.
+- **Read-before-edit grounding**: `write_file` (overwrite) and `edit_file` refuse to touch a
+  file the model hasn't read this session — it can't blindly change something it only
+  imagined. `ToolContext.seen_files` tracks reads (and `@mention`ed files count as read);
+  toggle with `require_read_before_edit`. New-file creation is exempt. (Caveat: a shell `sed`
+  / `>` bypasses this, and the set isn't persisted across `/resume`.)
+- **Markdown rendering**: the main agent's answers render through `rich.markdown`
+  (syntax-highlighted code, lists, headings) by default (`render_markdown`); reasoning still
+  streams live and dimmed, and the answer is rendered once when complete.
+
+---
+
 ## Routing & effort
 
 - **Routing** (`routing.py`): `manual` always uses the default tier; `auto` classifies each
@@ -229,17 +257,23 @@ A turn containing an image is routed to `vision_tier` if one is configured.
 
 ## Memory, skills, commands, agents — global + project
 
-Loca keeps a **global** layer (applies everywhere) and a **project** layer (the workspace);
-project overrides global by name.
+Loca keeps a **built-in** layer (ships inside the package), a **global** layer (applies
+everywhere), and a **project** layer (the workspace). Project overrides global overrides
+built-in, by name.
 
-| What | Global | Project |
-|---|---|---|
-| Memory / rules | `~/.loca/AGENTS.md` | `AGENTS.md` in the workspace **and every ancestor dir** |
-| Settings | `~/.config/loca/config.toml` | `./loca.toml` |
-| Skills | `~/.loca/skills/<name>/SKILL.md` | `<workspace>/skills/<name>/SKILL.md` |
-| Slash commands | `~/.loca/commands/*.md` | `<workspace>/.loca/commands/*.md` |
-| Named sub-agents | `~/.loca/agents/*.md` | `<workspace>/.loca/agents/*.md` |
-| Models, sessions | `~/.loca/models`, `~/.loca/sessions` | (shared) |
+| What | Built-in | Global | Project |
+|---|---|---|---|
+| Memory / rules | – | `~/.loca/AGENTS.md` | `AGENTS.md` in the workspace **and every ancestor dir** |
+| Settings | defaults | `~/.config/loca/config.toml` | `./loca.toml` |
+| Skills | `localagent/builtins/skills/` | `~/.loca/skills/<name>/SKILL.md` | `<workspace>/skills/<name>/SKILL.md` |
+| Slash commands | – | `~/.loca/commands/*.md` | `<workspace>/.loca/commands/*.md` |
+| Named sub-agents | `localagent/builtins/agents/` | `~/.loca/agents/*.md` | `<workspace>/.loca/agents/*.md` |
+| Models, sessions | – | `~/.loca/models`, `~/.loca/sessions` | (shared) |
+
+The **built-in** skills (code-review, security-review, verify, pr-review, changelog,
+document-codebase, git-commit, deep-research) and named agents (`explore`, `plan`,
+`general`) are bundled in the wheel, so they work in every workspace — not just the Loca
+repo. A global or project file with the same name shadows a built-in.
 
 **Memory** (`memory.py`) is loaded into the system prompt every session: the global file,
 then each ancestor directory's `AGENTS.md` from `/` down to the workspace (so a nested
@@ -295,9 +329,12 @@ annotated starter.
 | `models_dir` | `~/.loca/models` | Folder scanned for `.gguf` files |
 | `base_url` / `model` / `api_key` | LM Studio defaults | Remote OpenAI-compatible endpoint (alternative to local files) |
 | `temperature` / `max_tokens` | 0.2 / 4096 | Generation defaults (per-family sampling overrides for local gguf) |
+| `max_retries` / `retry_base_delay` | 2 / 0.5 | Retry transient model/network errors with exponential backoff (0 disables) |
 | `permission_mode` | `ask` | `ask` / `allowlist` / `auto` |
 | `allow_rules` / `deny_rules` / `ask_rules` | – | Fine-grained `Tool(glob)` rules |
 | `restrict_to_workspace` | `true` | Prompt for file access outside the workspace |
+| `require_read_before_edit` | `true` | Refuse editing/overwriting a file not read this session |
+| `render_markdown` | `true` | Render the model's answers as Markdown (code highlighting, lists) |
 | `effort` | `medium` | `low` / `medium` / `high` / `max` |
 | `plan_mode` | `false` | Start read-only |
 | `stream` | `true` | Stream tokens |

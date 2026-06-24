@@ -109,6 +109,10 @@ class Config:
     model: str = ""  # empty => auto-detect the first model the server reports
     temperature: float = 0.2
     max_tokens: int = 4096
+    # Resilience: retry transient model/network errors (timeouts, 5xx, rate limits,
+    # dropped connections) with exponential backoff before failing the turn.
+    max_retries: int = 2  # 0 disables retries
+    retry_base_delay: float = 0.5  # base seconds; doubles each retry, capped + jittered
     context_messages: int = 40  # hard cap on recent messages kept in context
     # When the conversation exceeds this many characters (~4 chars/token), older
     # turns are summarized into a compact note instead of being silently dropped.
@@ -140,6 +144,8 @@ class Config:
     ask_rules: list[str] = field(default_factory=list)
     restrict_to_workspace: bool = True  # prompt for file access outside the workspace
     show_reasoning: bool = True  # show <think> reasoning (dimmed) from local models
+    render_markdown: bool = True  # render the model's answers as Markdown (code blocks, lists)
+    require_read_before_edit: bool = True  # refuse editing/overwriting a file not read this session
     max_steps: int = 25  # max tool-call iterations per user turn (main agent)
     subagent_max_steps: int = 15  # max tool-call iterations for a sub-agent
     max_subagent_depth: int = 2  # how deep sub-agents may spawn sub-agents
@@ -326,6 +332,8 @@ api_key = "lm-studio"          # LM Studio ignores this; the SDK just needs a va
 model = ""                      # used when no tiers are defined; "" = auto-detect
 temperature = 0.2
 max_tokens = 4096
+max_retries = 2                 # retry transient model/network errors (0 disables)
+retry_base_delay = 0.5          # base backoff seconds; doubles each retry, capped + jittered
 context_messages = 40
 max_context_chars = 48000       # over this, older turns are summarized (not dropped)
 compact_keep_recent = 6         # recent messages kept verbatim when compacting
@@ -334,6 +342,8 @@ compact_keep_recent = 6         # recent messages kept verbatim when compacting
 permission_mode = "ask"         # ask | allowlist | auto
 restrict_to_workspace = true    # prompt before touching files outside the workspace
 show_reasoning = true           # show <think> reasoning (dimmed) from local models
+render_markdown = true          # render answers as Markdown (code highlighting, lists, headings)
+require_read_before_edit = true # refuse editing/overwriting a file you haven't read this session
 # Fine-grained rules that override the mode. Form: "Tool(glob)" or "Tool".
 # Aliases: Bash/Shell=run_shell, Write=write_file, Edit=edit_file, Read=read_file.
 # allow_rules = ["run_shell(git status*)", "run_shell(ls*)"]
@@ -354,6 +364,18 @@ workspace = "."
 skills_dir = "skills"
 memory_file = "AGENTS.md"
 enable_web = true
+
+# --- Lifecycle hooks (OPTIONAL) ---------------------------------------------
+# Run a shell command at lifecycle events. A PostToolUse hook on edits is a cheap
+# way to surface problems the moment they appear: its output is fed back to the
+# model, so a failing check forces the model to react instead of moving on. Keep
+# it FAST (format / lint / typecheck) — full test or app verification is better
+# done once at the end of a change (load the `verify` skill), not after every edit.
+#
+# [[hooks]]
+# event = "PostToolUse"
+# matcher = "edit_file"          # fires after edit_file (add a second hook for write_file)
+# command = "ruff check . 2>&1 | tail -20"
 
 # --- Model tiers & routing (OPTIONAL) ---------------------------------------
 # Define tiers to let Loca pick between a small/fast model and a large/powerful
