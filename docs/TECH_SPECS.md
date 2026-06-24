@@ -114,7 +114,8 @@ quality. `localmodels.py` matches the model's filename to a profile, applied aut
 | Family | temperature | top_p | top_k | repeat_penalty |
 |---|---|---|---|---|
 | gpt-oss (Harmony) | 1.0 | 1.0 | – | **disabled (1.0)** |
-| Qwen3 / Qwen3-Coder / Qwen2.5 | 0.7 | 0.8 | 20 | 1.05 |
+| Qwen3-Thinking | 0.6 | 0.95 | 20 | – |
+| Qwen3 / Qwen2.5 | 0.7 | 0.8 | 20 | 1.05 |
 | Mistral / Devstral / Codestral | 0.15 | 1.0 | – | 1.0 |
 | GLM | 0.6 | 0.95 | – | 1.0 |
 | Llama | 0.6 | 0.9 | – | 1.0 |
@@ -123,11 +124,22 @@ quality. `localmodels.py` matches the model's filename to a profile, applied aut
 Override any of these per tier in `loca.toml` (`temperature`, `top_p`, `top_k`, `min_p`,
 `repeat_penalty`).
 
+### Reasoning / thinking
+
+All recommended models are *thinking* models, and their reasoning is shown (dimmed) and kept
+out of the stored conversation. llama.cpp returns the model's thinking in a separate
+`reasoning_content` field (not inline `<think>`); Loca streams it via `on_text(text,
+is_reasoning=True)`, and `llm.reasoning_content_of()` reads it (falling back to the SDK's
+`model_extra`). **Effort drives the reasoning level where the model supports it:**
+`localmodels.reasoning_request()` maps effort → gpt-oss's `reasoning_effort`
+(low/medium/high, sent raw via `extra_body`); Qwen3-Thinking reasons inherently, so it needs
+no flag. So "effort" scales *real* thinking — it isn't cosmetic.
+
 ### Tool-call recovery
 
 Small local models occasionally emit a tool call as plain *text* rather than as a structured
-call (e.g. Qwen3-Coder sometimes drops the `<tool_call>` wrapper, which the server can't
-parse). `toolcalls.recover_tool_calls()` detects the common text formats — Qwen/Hermes XML
+call (e.g. some Qwen models occasionally drop the `<tool_call>` wrapper, which the server
+can't parse). `toolcalls.recover_tool_calls()` detects the common text formats — Qwen/Hermes XML
 (`<function=…><parameter=…>`), Hermes JSON, and Mistral `[TOOL_CALLS]` — and reconstructs the
 call so the agent loop keeps working. The agent loop calls it whenever a response has no
 structured tool calls but its text looks like one. (See [DEVELOPMENT.md](DEVELOPMENT.md) for
@@ -144,14 +156,15 @@ buffers + KV cache (grows with context length) + room for the OS.
 | Memory | ~GPU budget | Comfortable model + context |
 |---|---|---|
 | 16 GB | ~12 GB | gpt-oss-20b at short context (tight) |
-| 24 GB | ~18 GB | gpt-oss-20b comfortably; Qwen3-Coder-30B Q4 is tight |
-| 32 GB | ~24 GB | Qwen3-Coder-30B Q4 (~18 GB) + headroom |
-| 48 GB | ~36 GB | Qwen3-Coder-30B Q6 (~25 GB), or both tiers loaded |
+| 24 GB | ~18 GB | gpt-oss-20b comfortably; Qwen3-30B-Thinking Q4 is tight |
+| 32 GB | ~24 GB | Qwen3-30B-A3B-Thinking Q4 (~18 GB) + headroom |
+| 48 GB | ~36 GB | Qwen3-30B-A3B-Thinking Q4 + gpt-oss-20b both loaded |
 | 128 GB | ~96 GB | gpt-oss-120b (~63 GB) |
 
 Why these models: they're small-active **MoE** models (gpt-oss-20b is 21B with 3.6B active;
-Qwen3-Coder-30B is 30B with 3.3B active), so they're fast for their size, and they have
-reliable llama.cpp tool-calling — the single most important property for an agent.
+Qwen3-30B-A3B-Thinking is 30B with 3.3B active), so they're fast for their size, they're all
+**thinking** models, and they have reliable llama.cpp tool-calling — the most important
+property for an agent.
 
 ---
 

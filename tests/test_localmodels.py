@@ -1,4 +1,10 @@
-from localagent.localmodels import DEFAULT_PROFILE, LocalModel, discover, profile_for
+from localagent.localmodels import (
+    DEFAULT_PROFILE,
+    LocalModel,
+    discover,
+    profile_for,
+    reasoning_request,
+)
 
 
 def test_family_profiles():
@@ -42,3 +48,17 @@ def test_localmodel_matches(tmp_path):
     p.write_bytes(b"x")
     lm = LocalModel(name="Qwen3-Coder", path=p, size=1)
     assert lm.matches("qwen") and not lm.matches("llama")
+
+
+def test_thinking_sampling_profile():
+    p = profile_for("Qwen3-30B-A3B-Thinking-2507-Q4_K_M.gguf")
+    assert p["temperature"] == 0.6 and p["top_p"] == 0.95 and p["top_k"] == 20
+
+
+def test_reasoning_request_scales_with_effort():
+    # gpt-oss: effort -> reasoning_effort (real thinking dial).
+    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "low") == {"reasoning_effort": "low"}
+    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "high") == {"reasoning_effort": "high"}
+    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "max") == {"reasoning_effort": "high"}
+    # Qwen3-Thinking reasons inherently — no request flag needed.
+    assert reasoning_request("Qwen3-30B-A3B-Thinking-2507.gguf", "high") == {}

@@ -47,18 +47,33 @@ this reliable on local models:
 A small cosmetic consequence: when streaming, a leaked tool call's raw text flashes by before
 recovery kicks in. Functionally fine; could be polished by buffering.
 
+### Thinking is now real, not cosmetic
+
+The `✻ Thinking…` spinner used to be the only sign of "thinking" — and with the original
+non-thinking Qwen3-Coder default, nothing actually reasoned. Two changes fixed it:
+- llama.cpp returns a model's reasoning in a separate **`reasoning_content`** field (not
+  inline `<think>`), and Loca read only `content` — so reasoning was silently dropped. We now
+  capture it (`llm.reasoning_content_of`, streamed via `on_text(text, is_reasoning=True)`) and
+  show it dimmed, kept out of stored context.
+- All shipped models are now **thinking** models: we swapped non-thinking
+  Qwen3-Coder-30B-Instruct for **Qwen3-30B-A3B-Thinking-2507**; gpt-oss already reasons.
+- **Effort drives the reasoning level** (`localmodels.reasoning_request`): gpt-oss honors
+  `reasoning_effort` low/medium/high; Qwen3-Thinking reasons inherently. Effort scales *real*
+  thinking, not a label. (Verified end-to-end: the thinking model streams a full reasoning
+  trace and still tool-calls correctly.)
+
 ### Model selection caveats (as of the 2025–2026 research)
 
 - **gpt-oss-120b's agentic tool-calling is unverified.** It fits 128 GB on size/speed, but its
   multi-step tool reliability was *not* confirmed (a vendor claim to that effect failed
-  adversarial verification). Qwen3-Coder-30B may remain the better *agent* even on a big
-  machine — validate before recommending 120b as a primary.
+  adversarial verification). Qwen3-30B-A3B-Thinking may remain the better *agent* even on a
+  big machine — validate before recommending 120b as a primary.
 - **This space moves fast.** The recommendations are from late-2025/2026 sources. Newer models
   (GLM-4.x, Qwen3-Coder-Next, Devstral 2, etc.) are credible upgrades — re-check their GGUF
   availability, sizes, and llama.cpp tool-calling before adopting. When adding one, give it a
   sampling profile (`localmodels._PROFILES`) and consider a curated `--pull` entry.
 - **Devstral-Small-24B** is a strong coder but its llama.cpp tool-calling is template-fragile
-  (documented malformed-JSON cases). Keep it secondary behind Qwen3-Coder.
+  (documented malformed-JSON cases). Keep it secondary behind Qwen3-Thinking.
 - **gpt-oss requires `--jinja`** so its embedded Harmony template is applied; without it,
   tool calls don't work.
 

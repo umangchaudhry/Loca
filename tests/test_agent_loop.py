@@ -26,7 +26,7 @@ class FakeClient:
         self.scripted = scripted
         self.i = 0
 
-    def chat(self, messages, tools=None, stream=False, on_text=None):
+    def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None):
         msg = self.scripted[min(self.i, len(self.scripted) - 1)]
         self.i += 1
         return msg

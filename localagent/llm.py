@@ -20,6 +20,18 @@ from openai import OpenAI
 from .config import Config, ModelSpec
 
 
+def reasoning_content_of(obj: Any) -> str | None:
+    """Extract a model's reasoning text from an OpenAI-style message/delta. llama.cpp
+    returns thinking in a non-standard ``reasoning_content`` field, which the SDK keeps
+    as an extra attribute (or in ``model_extra``)."""
+    rc = getattr(obj, "reasoning_content", None)
+    if rc is None:
+        extra = getattr(obj, "model_extra", None)
+        if extra:
+            rc = extra.get("reasoning_content")
+    return rc
+
+
 class LLMClient:
     def __init__(
         self,
@@ -65,13 +77,15 @@ class LLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         stream: bool = False,
-        on_text: Callable[[str], None] | None = None,
+        on_text: Callable[[str, bool], None] | None = None,
+        reasoning: dict[str, Any] | None = None,
     ) -> Any:
         """Send a chat completion request; return the first choice's message.
 
-        When ``stream`` is true, text deltas are passed to ``on_text`` as they
-        arrive and the streamed pieces are reassembled into a message object with
-        the same ``.content`` / ``.tool_calls`` shape as the non-streaming path.
+        ``on_text(text, is_reasoning)`` receives streamed deltas as they arrive — the
+        model's thinking (which llama.cpp surfaces in ``reasoning_content``) is flagged
+        is_reasoning=True. ``reasoning`` carries per-request reasoning controls, e.g.
+        ``{"reasoning_effort": "high"}`` for gpt-oss; they're sent raw to the server.
         """
         kwargs: dict[str, Any] = {
             "model": self.resolve_model(),
@@ -82,6 +96,8 @@ class LLMClient:
         if self.sampling.get("top_p") is not None:
             kwargs["top_p"] = self.sampling["top_p"]
         extra = {k: self.sampling[k] for k in ("top_k", "min_p", "repeat_penalty") if k in self.sampling}
+        if reasoning:
+            extra.update(reasoning)  # reasoning_effort / chat_template_kwargs -> raw body
         if extra:
             kwargs["extra_body"] = extra
         if tools:
@@ -92,8 +108,9 @@ class LLMClient:
             return resp.choices[0].message
         return self._chat_streaming(kwargs, on_text)
 
-    def _chat_streaming(self, kwargs: dict[str, Any], on_text: Callable[[str], None] | None) -> Any:
+    def _chat_streaming(self, kwargs: dict[str, Any], on_text: Callable[[str, bool], None] | None) -> Any:
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         calls: dict[int, dict[str, str]] = {}
         try:
             stream = self.client.chat.completions.create(stream=True, **kwargs)
@@ -101,19 +118,28 @@ class LLMClient:
             # Some servers reject streaming + tools; fall back to a normal call.
             resp = self.client.chat.completions.create(**kwargs)
             msg = resp.choices[0].message
-            if on_text and msg.content:
-                on_text(msg.content)
+            if on_text:
+                rc = reasoning_content_of(msg)
+                if rc:
+                    on_text(rc, True)
+                if msg.content:
+                    on_text(msg.content, False)
             return msg
 
         for chunk in stream:
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
+            rtext = reasoning_content_of(delta)  # the model's thinking
+            if rtext:
+                reasoning_parts.append(rtext)
+                if on_text:
+                    on_text(rtext, True)
             text = getattr(delta, "content", None)
             if text:
                 content_parts.append(text)
                 if on_text:
-                    on_text(text)
+                    on_text(text, False)
             for tc in getattr(delta, "tool_calls", None) or []:
                 slot = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
                 if tc.id:
@@ -133,7 +159,11 @@ class LLMClient:
             )
             for i in sorted(calls)
         ]
-        return SimpleNamespace(content="".join(content_parts) or None, tool_calls=tool_calls or None)
+        return SimpleNamespace(
+            content="".join(content_parts) or None,
+            tool_calls=tool_calls or None,
+            reasoning_content="".join(reasoning_parts) or None,
+        )
 
 
 class ModelRegistry:

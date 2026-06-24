@@ -30,6 +30,9 @@ _SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$
 _PROFILES: list[tuple[tuple[str, ...], dict]] = [
     # gpt-oss (Harmony): OpenAI says temp 1.0 / top_p 1.0 and NO repetition penalty.
     (("gpt-oss", "gpt_oss"), {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "repeat_penalty": 1.0}),
+    # Qwen3 *thinking* models (e.g. Qwen3-30B-A3B-Thinking-2507) — Qwen-recommended.
+    (("qwen3-thinking", "a3b-thinking", "thinking-2507"),
+     {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}),
     # Qwen3-Coder / Qwen3 / Qwen2.5 (Qwen-recommended).
     (("qwen3-coder", "qwen3coder", "qwen3", "qwen2.5", "qwen2_5", "qwen25", "qwen"),
      {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.05}),
@@ -53,6 +56,21 @@ def profile_for(name: str) -> dict | None:
         if any(k in n for k in keys):
             return dict(prof)
     return None
+
+
+# Per-family reasoning controls, keyed off Loca's effort level (sent raw to the
+# server via extra_body). gpt-oss honors reasoning_effort low/medium/high so effort
+# scales how much it thinks; other thinking models (e.g. Qwen3-Thinking) reason
+# inherently and need no flag, so we leave them alone.
+_GPT_OSS_EFFORT = {"low": "low", "medium": "medium", "high": "high", "max": "high"}
+
+
+def reasoning_request(name: str, effort: str) -> dict:
+    """Per-request reasoning controls for a model family at the given effort level."""
+    n = (name or "").lower()
+    if "gpt-oss" in n or "gpt_oss" in n:
+        return {"reasoning_effort": _GPT_OSS_EFFORT.get(effort, "medium")}
+    return {}
 
 
 def resolve_models_dir(models_dir: str | Path | None) -> Path:
