@@ -91,8 +91,11 @@ in [TECH_SPECS.md](TECH_SPECS.md#apple-silicon-memory-math).
 - **No retry/backoff** on transient model/network errors — a single blip ends the turn. A
   small retry wrapper in `llm.LLMClient.chat` would harden long sessions.
 - **Streaming + leaked tool calls** show raw markup briefly before recovery (cosmetic).
-- **Multi-RAM auto-detection** (suggesting/pulling a model sized to the machine) is
-  intentionally deferred — the models-folder design already adapts to whatever you add.
+- **Multi-RAM auto-detection** is done: `hardware.py` detects RAM, `recommend_models()`
+  tiers it (32/48/64/128 GB), and `auto_ctx()` sizes each model's context to fit. `loca --init`
+  / `/init` (`setup.py`) downloads the tier's models and writes an editable config. The
+  KV-per-token cost in `auto_ctx` is a conservative heuristic (not read from GGUF metadata) —
+  fine in practice; revisit if a model's KV is unusually large.
 - **MCP** is stdio only (no HTTP transport).
 - **Tests**: a `tests/` suite covers the critical logic (permissions, recovery parser,
   discovery/config, reasoning, memory, sessions, and the agent loop with a mock client). Run

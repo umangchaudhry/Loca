@@ -21,7 +21,8 @@ _MODE_STYLE = {"ask": "ansiyellow", "auto": "ansired", "plan": "ansicyan", "allo
 
 # Built-in slash commands → one-line help, used for autocomplete.
 BUILTIN_COMMANDS = {
-    "help": "Show help", "mode": "Set permission mode (ask/allowlist/auto)",
+    "help": "Show help",
+    "init": "Download + configure models for this machine", "mode": "Set permission mode (ask/allowlist/auto)",
     "plan": "Toggle read-only plan mode", "effort": "Set effort (low/medium/high/max)",
     "route": "Set routing (manual/auto)", "tier": "Set the default model tier",
     "models": "List local models + tiers", "model": "Switch the model",

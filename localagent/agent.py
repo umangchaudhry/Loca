@@ -384,6 +384,21 @@ class Agent:
         self.main.tier = tier
         return tier
 
+    def reload_models(self) -> None:
+        """Re-read config from disk (e.g. after /init wrote one) and rebuild the
+        model registry + tiers in place, so the running session picks up new models."""
+        from .config import load_config
+
+        cfg = load_config()
+        for field in ("models", "default_tier", "router_tier", "routing_mode",
+                      "max_context_chars", "models_dir"):
+            setattr(self.config, field, getattr(cfg, field))
+        self.models = ModelRegistry(self.config)
+        self.models.server_manager = self.llama
+        self.router.registry = self.models
+        self.main.tier = self.models.default_tier()
+        self.refresh_system()
+
     @property
     def messages(self) -> list[dict[str, Any]]:
         return self.main.messages

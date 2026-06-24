@@ -35,10 +35,12 @@ loca (CLI/REPL)
 
 ```
 localagent/
-  cli.py          argparse + REPL + slash commands + --pull/--models/--setup-llama
+  cli.py          argparse + REPL + slash commands + --init/--pull/--models/--setup-llama
   agent.py        AgentRunner (the loop, incl. tool-call recovery) + Agent (session)
-  llm.py          LLMClient (streaming + per-tier sampling) + ModelRegistry
-  localmodels.py  discover .gguf in the models folder + per-family sampling profiles
+  llm.py          LLMClient (streaming + sampling + reasoning) + ModelRegistry
+  localmodels.py  discover .gguf + per-family sampling + reasoning profiles
+  hardware.py     detect RAM; auto-size context (auto_ctx) + recommend models by tier
+  setup.py        `loca --init` / `/init`: RAM-aware download + write config
   download.py     `loca --pull`: fetch curated models from Hugging Face
   provision.py    `loca --setup-llama`: download a prebuilt llama-server (no Homebrew)
   servers.py      start/stop/supervise llama-server processes
@@ -167,6 +169,26 @@ Why these models: they're small-active **MoE** models (gpt-oss-20b is 21B with 3
 Qwen3.6-35B-A3B is 35B with ~3B active), so they're fast for their size, they're all
 **thinking** models, and they have reliable llama.cpp tool-calling — the most important
 property for an agent.
+
+---
+
+## Setup & auto-sizing (`/init`)
+
+Both *which models* to run and *how much context* to give them scale with the machine's
+memory, so there's nothing to hand-tune. `hardware.py`:
+
+- `total_ram_gb()` reads system RAM via `os.sysconf` (no dependency).
+- `recommend_models(ram)` → the curated set for the tier: 32 GB → gpt-oss-20b; 48–64 GB →
+  + Qwen3.6-35B; 128 GB → + gpt-oss-120b; under 32 GB is unsupported.
+- `auto_ctx(model_bytes, ram)` → a safe context window: `(0.70·RAM − weights − ~3 GB) ÷
+  ~140 KB/token`, clamped to [8k, 128k] and rounded to 4k. Conservative (under-allocates →
+  no OOM). `compaction_chars(ctx)` derives the compaction threshold (~60% of the window).
+
+`loca --init` / `/init` (`setup.py`) detects RAM, confirms, downloads the tier's models, and
+writes a global `~/.config/loca/config.toml` pinning the tiers with auto-sized `ctx` and
+`max_context_chars` — all editable by hand. Drop-in models (no config) get auto-sized the same
+way via `config._spec_from_local`, and explicit config always wins. On a fresh install with no
+models, `loca` starts into an empty state that points you to `/init`.
 
 ---
 
