@@ -56,9 +56,13 @@ def test_thinking_sampling_profile():
 
 
 def test_reasoning_request_scales_with_effort():
-    # gpt-oss: effort -> reasoning_effort (real thinking dial).
+    # gpt-oss: effort -> native reasoning_effort.
     assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "low") == {"reasoning_effort": "low"}
     assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "high") == {"reasoning_effort": "high"}
     assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "max") == {"reasoning_effort": "high"}
-    # Qwen3-Thinking reasons inherently — no request flag needed.
-    assert reasoning_request("Qwen3-30B-A3B-Thinking-2507.gguf", "high") == {}
+    # thinking / hybrid models: effort -> reasoning-token budget (uncapped at max).
+    assert reasoning_request("Qwen3-30B-A3B-Thinking-2507.gguf", "low") == {"thinking_budget_tokens": 512}
+    assert reasoning_request("Qwen3.6-35B-A3B.gguf", "high") == {"thinking_budget_tokens": 8192}
+    assert reasoning_request("Qwen3-30B-A3B-Thinking-2507.gguf", "max") == {}
+    # non-thinking model (e.g. Qwen3-Coder Instruct): no reasoning control.
+    assert reasoning_request("Qwen3-Coder-30B-A3B-Instruct.gguf", "high") == {}

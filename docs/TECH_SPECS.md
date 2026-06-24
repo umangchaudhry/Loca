@@ -114,7 +114,7 @@ quality. `localmodels.py` matches the model's filename to a profile, applied aut
 | Family | temperature | top_p | top_k | repeat_penalty |
 |---|---|---|---|---|
 | gpt-oss (Harmony) | 1.0 | 1.0 | – | **disabled (1.0)** |
-| Qwen3-Thinking | 0.6 | 0.95 | 20 | – |
+| Qwen3-Thinking / Qwen3.5 / Qwen3.6 | 0.6 | 0.95 | 20 | – |
 | Qwen3 / Qwen2.5 | 0.7 | 0.8 | 20 | 1.05 |
 | Mistral / Devstral / Codestral | 0.15 | 1.0 | – | 1.0 |
 | GLM | 0.6 | 0.95 | – | 1.0 |
@@ -131,9 +131,11 @@ out of the stored conversation. llama.cpp returns the model's thinking in a sepa
 `reasoning_content` field (not inline `<think>`); Loca streams it via `on_text(text,
 is_reasoning=True)`, and `llm.reasoning_content_of()` reads it (falling back to the SDK's
 `model_extra`). **Effort drives the reasoning level where the model supports it:**
-`localmodels.reasoning_request()` maps effort → gpt-oss's `reasoning_effort`
-(low/medium/high, sent raw via `extra_body`); Qwen3-Thinking reasons inherently, so it needs
-no flag. So "effort" scales *real* thinking — it isn't cosmetic.
+`localmodels.reasoning_request()` maps effort → the model's reasoning level: gpt-oss gets a
+native `reasoning_effort` (low/medium/high); thinking/hybrid models (Qwen3-Thinking, Qwen3.6,
+DeepSeek-R1, …) get a llama.cpp `thinking_budget_tokens` (low 512 → high 8192, uncapped at
+max). Both are sent raw via `extra_body`. So "effort" scales *real* thinking — verified: the
+budget changes reasoning length end-to-end.
 
 ### Tool-call recovery
 
@@ -156,13 +158,13 @@ buffers + KV cache (grows with context length) + room for the OS.
 | Memory | ~GPU budget | Comfortable model + context |
 |---|---|---|
 | 16 GB | ~12 GB | gpt-oss-20b at short context (tight) |
-| 24 GB | ~18 GB | gpt-oss-20b comfortably; Qwen3-30B-Thinking Q4 is tight |
-| 32 GB | ~24 GB | Qwen3-30B-A3B-Thinking Q4 (~18 GB) + headroom |
-| 48 GB | ~36 GB | Qwen3-30B-A3B-Thinking Q4 + gpt-oss-20b both loaded |
+| 24 GB | ~18 GB | gpt-oss-20b comfortably; a 30B+ model won't fit |
+| 32 GB | ~24 GB | gpt-oss-20b comfortably; Qwen3.6-35B (~22 GB) is tight |
+| 48 GB | ~36 GB | Qwen3.6-35B-A3B (~22 GB) primary; gpt-oss-20b as the fast tier |
 | 128 GB | ~96 GB | gpt-oss-120b (~63 GB) |
 
 Why these models: they're small-active **MoE** models (gpt-oss-20b is 21B with 3.6B active;
-Qwen3-30B-A3B-Thinking is 30B with 3.3B active), so they're fast for their size, they're all
+Qwen3.6-35B-A3B is 35B with ~3B active), so they're fast for their size, they're all
 **thinking** models, and they have reliable llama.cpp tool-calling — the most important
 property for an agent.
 

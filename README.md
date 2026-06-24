@@ -36,8 +36,8 @@ directly if you don't use Homebrew. You don't have to configure anything.
 Then grab a model and start:
 
 ```bash
-loca --pull qwen3-thinking-30b   # ~18 GB — a strong thinking model
-loca                             # run Loca in the current folder
+loca --pull qwen3.6-35b   # ~22 GB — a hybrid thinking coder
+loca                      # run Loca in the current folder
 ```
 
 > To remove Loca later: delete the repo, the `~/.loca` folder, and `~/.local/bin/loca`.
@@ -52,13 +52,13 @@ memory:
 | Your Mac's memory | Recommended model | Download |
 |---|---|---|
 | 16–24 GB | gpt-oss-20b (~12 GB) | `loca --pull gpt-oss-20b` |
-| 32–48 GB | Qwen3-30B-A3B-Thinking (~18 GB) | `loca --pull qwen3-thinking-30b` |
+| 32–48 GB | Qwen3.6-35B-A3B (~22 GB) | `loca --pull qwen3.6-35b` |
 | 128 GB | gpt-oss-120b (~63 GB) | `loca --pull gpt-oss-120b` |
 
 All recommended models are **thinking models** — you'll see the model reason (dimmed)
-before it acts, and that reasoning is genuine, not a placeholder. **Qwen3-30B-A3B-Thinking**
-is the best all-round pick (strong coding + tool use). **gpt-oss-20b** is smaller and faster,
-and its reasoning depth scales with the effort level.
+before it acts, and that reasoning is genuine, not a placeholder — and **the `/effort` level
+scales how much the model actually reasons.** **Qwen3.6-35B-A3B** is the best all-round pick
+(hybrid thinking, strong agentic coding + tool use). **gpt-oss-20b** is smaller and faster.
 
 - **Bring your own:** drop any `.gguf` file into `~/.loca/models` and Loca finds it.
 - **See what you have:** `loca --models`.
@@ -135,8 +135,8 @@ the [tech specs](docs/TECH_SPECS.md#configuration-reference).
   into `~/.loca/models`; check with `loca --models`.
 - **It feels slow** — the model may be bigger than your memory comfortably allows; try a
   smaller one from the table above.
-- **Odd answers, or it ignores its tools** — Qwen3-30B-A3B-Thinking and gpt-oss are the
-  most reliable picks; try one of those.
+- **Odd answers, or it ignores its tools** — Qwen3.6-35B-A3B and gpt-oss are the most
+  reliable picks; try one of those.
 
 ---
 

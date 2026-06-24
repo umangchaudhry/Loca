@@ -21,11 +21,11 @@ CURATED: dict[str, tuple[str, list[str] | None, str, str]] = {
         "32GB+",
         "~12 GB · fast thinking MoE (21B/3.6B active); effort scales its reasoning. Great fast tier.",
     ),
-    "qwen3-thinking-30b": (
-        "unsloth/Qwen3-30B-A3B-Thinking-2507-GGUF",
-        ["Qwen3-30B-A3B-Thinking-2507-Q4_K_M.gguf"],
+    "qwen3.6-35b": (
+        "unsloth/Qwen3.6-35B-A3B-GGUF",
+        ["Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"],
         "48GB",
-        "~18.5 GB · thinking MoE coder (always reasons). Recommended primary for 48GB.",
+        "~22 GB · hybrid thinking agentic-coder; effort scales its reasoning. Recommended primary.",
     ),
     "gpt-oss-120b": (
         "ggml-org/gpt-oss-120b-GGUF",
