@@ -1,18 +1,25 @@
-"""Web tools: search, fetch a URL as text, and a deep-research aggregator.
+"""Web tools: search, fetch a URL as text, render JS pages, and a deep-research
+aggregator.
 
 These reach out to the network even though the model runs locally. Disable them
 all by setting ``enable_web = false`` in loca.toml.
 
-Search prefers the ``ddgs`` library (maintained successor to
-``duckduckgo_search``) for robust results with snippets, and falls back to
-scraping DuckDuckGo's HTML endpoint when the library isn't installed or errors.
-For higher-quality search, swap ``_search`` for a provider with an API key
-(Brave, Tavily, SerpAPI...).
+Search is pluggable. With an API key for a keyed provider (Tavily, Brave, or
+SerpAPI) it uses that for higher-quality, rate-limit-resistant results; otherwise
+it falls back to keyless DuckDuckGo — the ``ddgs`` library (maintained successor
+to ``duckduckgo_search``) when installed, else scraping DuckDuckGo's HTML endpoint.
+Select the provider with ``search_provider`` in loca.toml (default "auto" picks the
+first provider whose key is present) and set keys there or via env.
+
+``web_fetch`` retrieves static HTML (fast, no JavaScript). ``browser_fetch`` drives
+a headless Chromium via Playwright to render JS-heavy pages — interactive directory
+search tools, single-page apps — that return little useful HTML to a plain fetch.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
+import os
 import re
 import urllib.parse
 from typing import Any
@@ -22,6 +29,22 @@ import httpx
 from .base import Tool, ToolContext
 
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) loca-agent/0.1"
+
+# Resolved search backend, set by :func:`apply_search_config` at registry build.
+# Default keeps tests/standalone calls deterministic: keyless DuckDuckGo.
+_SEARCH_CFG: dict[str, str] = {"provider": "duckduckgo", "tavily": "", "brave": "", "serpapi": ""}
+
+
+def apply_search_config(config: Any) -> None:
+    """Resolve the search provider + API keys from Config (falling back to env vars)
+    and store them for ``_search``. Called when the tool registry is built."""
+    prov = (getattr(config, "search_provider", "") or "auto").lower()
+    tavily = getattr(config, "tavily_api_key", "") or os.environ.get("TAVILY_API_KEY", "")
+    brave = getattr(config, "brave_api_key", "") or os.environ.get("BRAVE_API_KEY", "")
+    serpapi = getattr(config, "serpapi_api_key", "") or os.environ.get("SERPAPI_API_KEY", "")
+    if prov == "auto":  # first keyed provider with a key wins, else keyless DDG
+        prov = "tavily" if tavily else "brave" if brave else "serpapi" if serpapi else "duckduckgo"
+    _SEARCH_CFG.update(provider=prov, tavily=tavily, brave=brave, serpapi=serpapi)
 
 
 def _html_to_text(html: str) -> str:
@@ -82,8 +105,80 @@ def _search_html(query: str, max_results: int) -> list[dict[str, str]]:
     return out
 
 
+def _search_tavily(query: str, max_results: int, api_key: str) -> list[dict[str, str]]:
+    """Tavily search API (https://tavily.com). Returns title/href/body dicts."""
+    resp = httpx.post(
+        "https://api.tavily.com/search",
+        json={"api_key": api_key, "query": query, "max_results": max_results, "search_depth": "basic"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    out: list[dict[str, str]] = []
+    for r in (resp.json().get("results") or [])[:max_results]:
+        out.append({
+            "title": (r.get("title") or "").strip(),
+            "href": r.get("url") or "",
+            "body": (r.get("content") or "").strip(),
+        })
+    return out
+
+
+def _search_brave(query: str, max_results: int, api_key: str) -> list[dict[str, str]]:
+    """Brave Search API. Returns title/href/body dicts."""
+    resp = httpx.get(
+        "https://api.search.brave.com/res/v1/web/search",
+        params={"q": query, "count": max_results},
+        headers={"X-Subscription-Token": api_key, "Accept": "application/json"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    results = ((resp.json().get("web") or {}).get("results")) or []
+    out: list[dict[str, str]] = []
+    for r in results[:max_results]:
+        out.append({
+            "title": (r.get("title") or "").strip(),
+            "href": r.get("url") or "",
+            "body": (r.get("description") or "").strip(),
+        })
+    return out
+
+
+def _search_serpapi(query: str, max_results: int, api_key: str) -> list[dict[str, str]]:
+    """SerpAPI (Google engine). Returns title/href/body dicts."""
+    resp = httpx.get(
+        "https://serpapi.com/search.json",
+        params={"engine": "google", "q": query, "num": max_results, "api_key": api_key},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    out: list[dict[str, str]] = []
+    for r in (resp.json().get("organic_results") or [])[:max_results]:
+        out.append({
+            "title": (r.get("title") or "").strip(),
+            "href": r.get("link") or "",
+            "body": (r.get("snippet") or "").strip(),
+        })
+    return out
+
+
 def _search(query: str, max_results: int) -> list[dict[str, str]]:
-    """Search the web: prefer the library (snippets, robust), else HTML scrape."""
+    """Search the web via the configured provider, falling back to keyless DuckDuckGo.
+
+    A keyed provider (Tavily/Brave/SerpAPI) is used when selected and its key is set;
+    if that call errors (bad key, rate limit, outage) we degrade to DuckDuckGo rather
+    than failing the search. DuckDuckGo itself prefers the ddgs library, then HTML scrape.
+    """
+    prov = _SEARCH_CFG.get("provider", "duckduckgo")
+    # Resolved at call time (not frozen at import) so the right provider fn is used.
+    fn = {"tavily": _search_tavily, "brave": _search_brave, "serpapi": _search_serpapi}.get(prov)
+    key = _SEARCH_CFG.get(prov, "")
+    if fn and key:
+        try:
+            results = fn(query, max_results, key)
+            if results:
+                return results
+        except Exception:
+            pass  # keyed provider failed — degrade to DuckDuckGo below
     try:
         lib = _search_library(query, max_results)
         if lib:
@@ -136,6 +231,62 @@ def _web_fetch(args: dict[str, Any], ctx: ToolContext) -> str:
     if res["error"]:
         return f"Error fetching {url}: {res['error']}"
     return ctx.truncate(f"URL: {url}\n\n{res['text']}")
+
+
+_PLAYWRIGHT_HINT = (
+    "Error: browser_fetch needs Playwright + a browser, which aren't installed. Install with:\n"
+    "  pip install playwright && python -m playwright install chromium\n"
+    "Until then use web_fetch (it can't run JavaScript, so JS-rendered pages may be empty)."
+)
+
+
+def _browser_fetch(args: dict[str, Any], ctx: ToolContext) -> str:
+    """Render a page in headless Chromium (runs its JavaScript) and return text."""
+    url = args["url"]
+    raw_max = args.get("max_chars")
+    max_chars = int(raw_max) if raw_max else None
+    timeout = int(args.get("timeout", 30))
+    wait_selector = (args.get("wait_selector") or "").strip()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return _PLAYWRIGHT_HINT
+
+    title = ""
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(user_agent=_UA)
+                page.set_default_timeout(timeout * 1000)
+                page.goto(url, wait_until="domcontentloaded")
+                # Give JS a chance to populate the page: wait for an explicit selector
+                # if given, else until the network settles (best-effort, non-fatal).
+                if wait_selector:
+                    try:
+                        page.wait_for_selector(wait_selector)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=min(timeout, 8) * 1000)
+                    except Exception:
+                        pass
+                text = page.inner_text("body")
+                title = page.title()
+            finally:
+                browser.close()
+    except Exception as exc:
+        return (
+            f"Error rendering {url} with browser_fetch: {type(exc).__name__}: {exc}\n"
+            "(If a browser isn't installed, run: python -m playwright install chromium)"
+        )
+
+    text = re.sub(r"\n{3,}", "\n\n", text or "").strip()
+    if max_chars and len(text) > max_chars:
+        text = text[:max_chars] + f"\n... [truncated to {max_chars} chars] ..."
+    header = f"URL: {url}" + (f"\nTitle: {title}" if title else "")
+    return ctx.truncate(f"{header}\n\n{text}" if text else f"{header}\n\n(no readable text after rendering)")
 
 
 def _deep_research(args: dict[str, Any], ctx: ToolContext) -> str:
@@ -236,7 +387,11 @@ TOOLS = [
     ),
     Tool(
         name="web_fetch",
-        description="Fetch a URL and return its readable text content (HTML is stripped to text).",
+        description=(
+            "Fetch a URL and return its readable text content (HTML is stripped to text). "
+            "Fast, but does NOT run JavaScript — if the page comes back near-empty or is an "
+            "interactive search tool / single-page app, retry with browser_fetch."
+        ),
         parameters={
             "type": "object",
             "properties": {
@@ -249,6 +404,30 @@ TOOLS = [
             "required": ["url"],
         },
         run=_web_fetch,
+    ),
+    Tool(
+        name="browser_fetch",
+        description=(
+            "Fetch a URL by rendering it in a headless browser that RUNS the page's "
+            "JavaScript, then return the visible text. Use for pages web_fetch can't read: "
+            "JS-driven directory/search tools, dynamic listings, single-page apps. Slower "
+            "than web_fetch, so prefer web_fetch first and escalate to this when needed. "
+            "Pass wait_selector to wait for a specific element before reading."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "wait_selector": {
+                    "type": "string",
+                    "description": "Optional CSS selector to wait for before reading (e.g. results loaded).",
+                },
+                "timeout": {"type": "integer", "description": "Seconds to wait for load (default 30)."},
+                "max_chars": {"type": "integer", "description": "Optional cap on returned characters."},
+            },
+            "required": ["url"],
+        },
+        run=_browser_fetch,
     ),
     Tool(
         name="deep_research",

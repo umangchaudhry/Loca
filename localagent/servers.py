@@ -58,6 +58,19 @@ class LlamaServerManager:
                "--host", "127.0.0.1", "--port", str(port), "--jinja", "-ngl", "99"]
         if spec.ctx:
             cmd += ["-c", str(spec.ctx)]
+        # Quantize the KV cache (default q8_0) to fit more context in memory, and turn
+        # on flash attention (required for a quantized cache; "auto" => on when the cache
+        # is quantized). Together these let a 30B+ model reach 128k on a Mac. Anything
+        # appended later via llama_server_args / server_args still wins (llama.cpp takes
+        # the last flag), so users can override.
+        kv = (self.config.kv_cache_type or "f16").lower()
+        if kv and kv != "f16":
+            cmd += ["-ctk", kv, "-ctv", kv]
+        fa = (self.config.flash_attn or "auto").lower()
+        if fa == "auto":
+            fa = "on" if (kv and kv != "f16") else ""
+        if fa in ("on", "off"):
+            cmd += ["-fa", fa]
         if spec.mmproj:
             cmd += ["--mmproj", str(Path(spec.mmproj).expanduser())]
         cmd += list(self.config.llama_server_args) + list(spec.server_args or [])

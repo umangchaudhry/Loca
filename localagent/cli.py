@@ -33,7 +33,7 @@ HELP = """\
   /tier [name]     Show or set the default model tier
   /models          List model tiers and what the server currently has loaded
   /model [name]    Set the model id of the current default tier
-  /skills          List installed skills
+  /skills          List installed skills (run one with /<skill-name> [args])
   /tools           List enabled tools
   /memory          Show the persistent project memory file
   /commands        List user-defined slash commands (.loca/commands/*.md)
@@ -56,6 +56,12 @@ HELP = """\
 [bold]Routing modes[/bold]
   manual     Always use the default tier
   auto       Classify each task and pick a tier (needs 2+ tiers)
+
+[bold]Skills vs. commands[/bold]
+  Skills      Task instructions in <name>/SKILL.md, discovered from .loca/skills
+              (and .claude/skills). Run with /<skill-name> [args], or just describe
+              the task and Loca loads the matching skill on its own.
+  Commands    Prompt templates in .loca/commands/*.md. Run with /<command> [args].
 
 You can also just ask in plain English, e.g. "use the small model" or
 "auto-pick models" — the agent will reconfigure itself.
@@ -251,11 +257,15 @@ def _slash(agent: Agent, line: str) -> bool:
         agent.clear()
         console.print("[dim]Conversation cleared.[/dim]")
     else:
-        # Fall through to user-defined commands, then MCP prompts.
+        # Fall through to user-defined commands, then skills, then MCP prompts.
+        # Commands win over skills on a name clash (a command is an explicit template;
+        # a skill is a richer instruction set also reachable by intelligent invocation).
         name = cmd[1:]
         custom = agent.commands.get(name)
         if custom is not None:
             agent.run_turn(custom.render(arg))
+        elif agent.skills.get(name) is not None:
+            agent.run_skill(name, arg)
         elif name in agent.mcp.prompt_names():
             rendered = agent.mcp.render_prompt(name, _mcp_prompt_args(agent.mcp, name, arg))
             if rendered:

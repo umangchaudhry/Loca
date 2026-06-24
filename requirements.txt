@@ -13,3 +13,7 @@ ddgs>=6.0.0
 # Optional: let read_file extract text from PDFs. Without it, reading a .pdf
 # returns a hint to install this.
 pypdf>=4.0.0
+# Optional: browser_fetch renders JavaScript-heavy pages (interactive directories,
+# single-page apps) in headless Chromium. After installing, run once:
+#   python -m playwright install chromium
+# playwright>=1.40.0
