@@ -7,3 +7,6 @@ prompt_toolkit>=3.0.43
 huggingface_hub>=0.24.0        # `loca --pull` downloads models from Hugging Face
 # Optional: nicer HTML-to-text for the web_fetch tool.
 beautifulsoup4>=4.12.0
+# Optional: robust web_search / deep_research backend (real snippets, less
+# fragile than HTML scraping). Loca falls back to scraping if it's absent.
+ddgs>=6.0.0
