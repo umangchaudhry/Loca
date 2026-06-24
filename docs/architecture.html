@@ -1,0 +1,623 @@
+<title>Loca — Architecture</title>
+<style>
+  :root {
+    --ground: #14161c;
+    --ground-2: #181b22;
+    --surface: #1f232d;
+    --surface-2: #262b37;
+    --line: #313847;
+    --line-soft: #262c38;
+    --ink: #ece9e3;
+    --ink-dim: #a8afbd;
+    --ink-faint: #6d7585;
+    --amber: #e8a24c;        /* agent / control plane */
+    --amber-soft: rgba(232,162,76,.13);
+    --amber-line: rgba(232,162,76,.42);
+    --teal: #67aece;         /* inference / model plane */
+    --teal-soft: rgba(103,174,206,.13);
+    --teal-line: rgba(103,174,206,.42);
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, system-ui, "Helvetica Neue", Arial, sans-serif;
+    --maxw: 1120px;
+    --r: 7px;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background:
+      repeating-linear-gradient(0deg, transparent 0 31px, var(--line-soft) 31px 32px),
+      repeating-linear-gradient(90deg, transparent 0 31px, var(--line-soft) 31px 32px),
+      var(--ground);
+    background-attachment: fixed;
+    color: var(--ink);
+    font-family: var(--sans);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+
+  /* ---- typography ---- */
+  h1, h2, h3 { margin: 0; text-wrap: balance; font-weight: 600; }
+  p { margin: 0; }
+
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: .7rem;
+    letter-spacing: .22em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+  }
+
+  .sec-num {
+    font-family: var(--mono);
+    font-size: .7rem;
+    letter-spacing: .1em;
+    color: var(--amber);
+  }
+
+  /* ---- header ---- */
+  header {
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(0,0,0,.28), transparent);
+    padding: 60px 0 48px;
+  }
+  .wordmark {
+    font-family: var(--mono);
+    font-size: clamp(2.6rem, 8vw, 4.2rem);
+    font-weight: 600;
+    letter-spacing: -.02em;
+    line-height: 1;
+    color: var(--ink);
+    display: inline-flex;
+    align-items: center;
+  }
+  .wordmark .prompt { color: var(--amber); margin-right: .35ch; }
+  .cursor {
+    display: inline-block;
+    width: .52ch; height: 1em;
+    margin-left: .12ch;
+    background: var(--teal);
+    transform: translateY(.08em);
+    animation: blink 1.15s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .thesis {
+    font-size: clamp(1.15rem, 2.6vw, 1.6rem);
+    line-height: 1.4;
+    max-width: 30ch;
+    margin-top: 26px;
+    color: var(--ink);
+    font-weight: 400;
+  }
+  .thesis b { color: var(--amber); font-weight: 600; }
+  .thesis .m { color: var(--teal); font-weight: 600; }
+  .lede {
+    margin-top: 16px;
+    max-width: 62ch;
+    color: var(--ink-dim);
+    font-size: 1rem;
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 28px; }
+  .chip {
+    font-family: var(--mono);
+    font-size: .74rem;
+    color: var(--ink-dim);
+    border: 1px solid var(--line);
+    background: var(--surface);
+    border-radius: 100px;
+    padding: 5px 12px;
+    white-space: nowrap;
+  }
+  .chip span { color: var(--amber); }
+
+  /* ---- section scaffold ---- */
+  section { padding: 56px 0; border-bottom: 1px solid var(--line-soft); }
+  .sec-head { display: flex; align-items: baseline; gap: 14px; margin-bottom: 8px; }
+  .sec-head h2 { font-size: clamp(1.3rem, 3vw, 1.85rem); letter-spacing: -.01em; }
+  .sec-intro { color: var(--ink-dim); max-width: 64ch; margin-bottom: 32px; font-size: 1rem; }
+
+  /* ---- generic node card ---- */
+  .node {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    padding: 16px 16px 15px;
+    transition: transform .18s ease, border-color .18s ease, background .18s ease;
+  }
+  .node:hover { transform: translateY(-2px); border-color: var(--amber-line); }
+  .node .nt {
+    font-family: var(--mono);
+    font-size: .92rem;
+    font-weight: 600;
+    color: var(--ink);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .node .nf {
+    font-family: var(--mono);
+    font-size: .7rem;
+    color: var(--ink-faint);
+    margin-top: 3px;
+  }
+  .node .nd { font-size: .9rem; color: var(--ink-dim); margin-top: 9px; }
+  .tag {
+    font-family: var(--mono);
+    font-size: .6rem; letter-spacing: .12em; text-transform: uppercase;
+    padding: 2px 7px; border-radius: 4px;
+  }
+  .tag.ctrl { color: var(--amber); background: var(--amber-soft); }
+  .tag.inf  { color: var(--teal);  background: var(--teal-soft); }
+
+  /* ---- the loop ---- */
+  .loop-scroll { overflow-x: auto; padding-bottom: 8px; }
+  .loop {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(150px, 1fr));
+    gap: 0;
+    min-width: 720px;
+    align-items: stretch;
+  }
+  .step { position: relative; padding: 0 12px; }
+  .step:not(:last-child)::after {
+    content: "";
+    position: absolute; top: 38px; right: -7px;
+    width: 14px; height: 2px;
+    background: linear-gradient(90deg, var(--teal-line), var(--amber-line));
+    z-index: 2;
+  }
+  .step:not(:last-child)::before {
+    content: "";
+    position: absolute; top: 33px; right: -9px;
+    border-top: 6px solid transparent; border-bottom: 6px solid transparent;
+    border-left: 8px solid var(--amber-line);
+    z-index: 3;
+  }
+  .step .cell {
+    height: 100%;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    padding: 14px 13px;
+    transition: transform .18s ease, border-color .18s ease;
+  }
+  .step .cell:hover { transform: translateY(-2px); }
+  .step.gen .cell { border-color: var(--teal-line); background: linear-gradient(180deg, var(--teal-soft), var(--surface)); }
+  .step.gate .cell { border-color: var(--amber-line); background: linear-gradient(180deg, var(--amber-soft), var(--surface)); }
+  .step .sn {
+    font-family: var(--mono); font-size: .66rem; letter-spacing: .12em;
+    color: var(--ink-faint); display:block; margin-bottom: 6px;
+  }
+  .step .st { font-family: var(--mono); font-weight: 600; font-size: .9rem; color: var(--ink); }
+  .step .sd { font-size: .82rem; color: var(--ink-dim); margin-top: 7px; line-height: 1.45; }
+
+  .loopback {
+    display: flex; align-items: center; gap: 12px;
+    margin-top: 18px; min-width: 720px;
+    font-family: var(--mono); font-size: .76rem; color: var(--teal);
+  }
+  .loopback .bar {
+    flex: 1; height: 0; border-top: 2px dashed var(--teal-line);
+    position: relative;
+  }
+  .loopback .bar::before {
+    content: ""; position: absolute; left: -2px; top: -6px;
+    border-top: 6px solid transparent; border-bottom: 6px solid transparent;
+    border-right: 9px solid var(--teal-line);
+  }
+  .exits { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 22px; }
+  .exit {
+    display: flex; gap: 10px; align-items: flex-start;
+    background: var(--ground-2); border: 1px solid var(--line-soft);
+    border-radius: var(--r); padding: 12px 14px; flex: 1 1 280px;
+  }
+  .exit .k { font-family: var(--mono); color: var(--amber); font-size: .8rem; white-space: nowrap; padding-top: 1px; }
+  .exit.stop .k { color: var(--teal); }
+  .exit .v { font-size: .88rem; color: var(--ink-dim); }
+
+  /* ---- two planes ---- */
+  .planes { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+  .plane {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--ground-2);
+    padding: 20px;
+  }
+  .plane.ctrl { border-top: 3px solid var(--amber); }
+  .plane.inf  { border-top: 3px solid var(--teal); }
+  .plane-h { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 4px; }
+  .plane-h h3 { font-family: var(--mono); font-size: 1rem; }
+  .plane-sub { color: var(--ink-dim); font-size: .9rem; margin-bottom: 18px; }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+
+  /* ---- grids ---- */
+  .grid { display: grid; gap: 14px; }
+  .cols-3 { grid-template-columns: repeat(3, 1fr); }
+  .cols-2 { grid-template-columns: repeat(2, 1fr); }
+
+  .tools { grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .tool {
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: var(--r); padding: 14px;
+    transition: transform .18s ease, border-color .18s ease;
+  }
+  .tool:hover { transform: translateY(-2px); border-color: var(--amber-line); }
+  .tool .th { font-family: var(--mono); font-size: .8rem; color: var(--amber); letter-spacing: .04em; }
+  .tool ul { margin: 9px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; }
+  .tool li { font-family: var(--mono); font-size: .78rem; color: var(--ink-dim); }
+  .tool.mcp .th { color: var(--teal); }
+
+  /* ---- model flow ---- */
+  .flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 0; overflow-x: auto; }
+  .fstep {
+    flex: 1 1 0; min-width: 158px; position: relative;
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: var(--r); padding: 14px; margin-right: 22px;
+  }
+  .fstep:last-child { margin-right: 0; }
+  .fstep:not(:last-child)::after {
+    content: "›"; position: absolute; right: -16px; top: 50%; transform: translateY(-50%);
+    font-family: var(--mono); font-size: 1.4rem; color: var(--teal-line);
+  }
+  .fstep .fn { font-family: var(--mono); font-size: .66rem; letter-spacing: .12em; color: var(--ink-faint); }
+  .fstep .ft { font-family: var(--mono); font-weight: 600; font-size: .86rem; color: var(--teal); margin-top: 5px; }
+  .fstep .fd { font-size: .82rem; color: var(--ink-dim); margin-top: 7px; }
+
+  /* ---- layers ---- */
+  .layer {
+    display: grid; grid-template-columns: 168px 1fr; gap: 18px; align-items: center;
+    background: var(--ground-2); border: 1px solid var(--line-soft);
+    border-radius: var(--r); padding: 14px 18px;
+  }
+  .layer + .layer { margin-top: 10px; }
+  .layer .lname { font-family: var(--mono); font-size: .85rem; color: var(--ink); }
+  .layer .lpath { font-family: var(--mono); font-size: .72rem; color: var(--ink-faint); margin-top: 2px; }
+  .layer .ldesc { color: var(--ink-dim); font-size: .9rem; }
+  .layer.l1 { border-left: 3px solid var(--ink-faint); }
+  .layer.l2 { border-left: 3px solid var(--teal); }
+  .layer.l3 { border-left: 3px solid var(--amber); }
+  .layer .win { font-family: var(--mono); font-size: .66rem; color: var(--amber); letter-spacing: .08em; }
+
+  .applies { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .applies .lbl { font-family: var(--mono); font-size: .72rem; color: var(--ink-faint); letter-spacing: .1em; text-transform: uppercase; }
+
+  /* ---- module map ---- */
+  .modmap { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .modgrp h4 {
+    font-family: var(--mono); font-size: .72rem; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--ink-faint); margin: 0 0 10px; padding-bottom: 7px; border-bottom: 1px solid var(--line-soft);
+  }
+  .modgrp ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .modgrp li { display: grid; grid-template-columns: 116px 1fr; gap: 10px; align-items: baseline; }
+  .modgrp .mf { font-family: var(--mono); font-size: .76rem; color: var(--amber); }
+  .modgrp .mf.inf { color: var(--teal); }
+  .modgrp .md { font-size: .8rem; color: var(--ink-dim); line-height: 1.4; }
+
+  /* ---- subsystems ---- */
+  .subs { grid-template-columns: repeat(3, 1fr); }
+
+  footer { padding: 40px 0 60px; color: var(--ink-faint); font-size: .82rem; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; justify-content: space-between; }
+  footer code { font-family: var(--mono); color: var(--ink-dim); }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; font-family: var(--mono); font-size: .74rem; }
+  .legend .sw { width: 11px; height: 11px; border-radius: 3px; }
+  .legend .a { background: var(--amber); }
+  .legend .t { background: var(--teal); }
+
+  /* reveal */
+  .reveal { opacity: 0; transform: translateY(14px); animation: rise .6s ease forwards; }
+  @keyframes rise { to { opacity: 1; transform: none; } }
+
+  a { color: var(--teal); }
+  :focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; border-radius: 3px; }
+
+  @media (max-width: 880px) {
+    .planes, .cols-3, .cols-2, .tools, .modmap, .subs { grid-template-columns: 1fr; }
+    .tools { grid-template-columns: 1fr 1fr; }
+    .layer { grid-template-columns: 1fr; gap: 6px; }
+  }
+  @media (max-width: 540px) {
+    .tools { grid-template-columns: 1fr; }
+    .modgrp li { grid-template-columns: 1fr; gap: 2px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .reveal { animation: none; opacity: 1; transform: none; }
+    .cursor { animation: none; }
+    .node, .tool, .step .cell { transition: none; }
+  }
+</style>
+
+<header>
+  <div class="wrap">
+    <div class="reveal">
+      <div class="wordmark"><span class="prompt">›</span>loca<span class="cursor" aria-hidden="true"></span></div>
+      <p class="thesis">A <b>tool-calling loop</b> wrapped around a <span class="m">local model</span>.</p>
+      <p class="lede">Everything Loca does is that loop — send the conversation and the available tools to a model running on your own Mac, run whatever it asks for (after a permission check), feed the results back, repeat. Permissions, model selection, memory, sub-agents, and skills are all layers around it.</p>
+      <div class="chips">
+        <div class="chip">runs <span>100% local</span> · no cloud</div>
+        <div class="chip">engine: <span>llama.cpp</span></div>
+        <div class="chip"><span>~6k</span> lines of Python</div>
+        <div class="chip">OpenAI-compatible API</div>
+        <div class="chip">Apple Silicon · Metal</div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<!-- ============ THE LOOP ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">01</span>
+      <h2>The loop</h2>
+    </div>
+    <p class="sec-intro">One user turn drives this cycle. <code style="font-family:var(--mono);color:var(--ink-dim)">AgentRunner._run</code> spins it until the model stops asking for tools — or the per-turn step budget runs out.</p>
+
+    <div class="loop-scroll">
+      <div class="loop">
+        <div class="step">
+          <div class="cell">
+            <span class="sn">01 · send</span>
+            <div class="st">Compose</div>
+            <p class="sd">System prompt, memory, skills catalog + conversation and tool schemas go to the model.</p>
+          </div>
+        </div>
+        <div class="step gen">
+          <div class="cell">
+            <span class="sn">02 · model</span>
+            <div class="st">Generate</div>
+            <p class="sd">The local GGUF replies, streaming its reasoning. It may ask to call tools.</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="cell">
+            <span class="sn">03 · parse</span>
+            <div class="st">Recover</div>
+            <p class="sd">If the model wrote a tool call as plain text, reconstruct it (Qwen / Hermes / Mistral).</p>
+          </div>
+        </div>
+        <div class="step gate">
+          <div class="cell">
+            <span class="sn">04 · permit</span>
+            <div class="st">Gate</div>
+            <p class="sd">Every risky call is checked against the mode + allow/deny rules + the workspace sandbox.</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="cell">
+            <span class="sn">05 · execute</span>
+            <div class="st">Run</div>
+            <p class="sd">The tool runs — read a file, run a command, search the web, spawn a sub-agent.</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="cell">
+            <span class="sn">06 · feed back</span>
+            <div class="st">Append</div>
+            <p class="sd">Results are appended to the conversation as a tool message.</p>
+          </div>
+        </div>
+      </div>
+      <div class="loopback">
+        <span>↺ repeat — back to&nbsp;<b style="color:var(--teal)">Generate</b></span>
+        <span class="bar" aria-hidden="true"></span>
+      </div>
+    </div>
+
+    <div class="exits">
+      <div class="exit stop">
+        <span class="k">no tool calls →</span>
+        <span class="v">The model returned a plain answer. Loca renders it as Markdown and the turn ends.</span>
+      </div>
+      <div class="exit">
+        <span class="k">budget hit →</span>
+        <span class="v">Stops at <code style="font-family:var(--mono)">max_steps × effort</code> tool calls, so a confused model can't spin forever.</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ TWO PLANES ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">02</span>
+      <h2>Two planes</h2>
+    </div>
+    <p class="sec-intro">The codebase splits cleanly in two: the <b style="color:var(--amber)">control plane</b> that drives the loop and gates actions, and the <b style="color:var(--teal)">inference plane</b> that turns local model files into an OpenAI-compatible endpoint.</p>
+
+    <div class="planes">
+      <div class="plane ctrl">
+        <div class="plane-h"><h3>Control plane</h3><span class="tag ctrl">drives the loop</span></div>
+        <p class="plane-sub">Takes the request, runs the cycle, decides what's allowed.</p>
+        <div class="stack">
+          <div class="node"><div class="nt">CLI &amp; REPL</div><div class="nf">cli.py · repl.py</div><div class="nd">Entry point, slash commands, interactive prompt with Esc-to-interrupt and Shift-Tab mode cycling.</div></div>
+          <div class="node"><div class="nt">Agent + AgentRunner</div><div class="nf">agent.py</div><div class="nd">The session (shared services) and the loop itself, including tool-call recovery and context compaction.</div></div>
+          <div class="node"><div class="nt">PermissionManager</div><div class="nf">permissions.py</div><div class="nd">ask / allowlist / auto modes, allow-deny-ask rules, workspace sandbox, read-only plan mode.</div></div>
+          <div class="node"><div class="nt">Router + Prompts</div><div class="nf">routing.py · prompts.py</div><div class="nd">Picks a model tier per task (by effort, manual or auto) and builds the system + sub-agent prompts.</div></div>
+        </div>
+      </div>
+
+      <div class="plane inf">
+        <div class="plane-h"><h3>Inference plane</h3><span class="tag inf">serves the model</span></div>
+        <p class="plane-sub">Drop a <code style="font-family:var(--mono)">.gguf</code> in a folder; Loca does the rest.</p>
+        <div class="stack">
+          <div class="node"><div class="nt">Config + discovery</div><div class="nf">config.py</div><div class="nd">Layered config; auto-builds model tiers from the GGUFs it finds — no setup required.</div></div>
+          <div class="node"><div class="nt">ModelRegistry + LLMClient</div><div class="nf">llm.py · localmodels.py</div><div class="nd">Maps tiers to clients; streaming, per-family sampling, and reasoning controls.</div></div>
+          <div class="node"><div class="nt">Hardware sizing</div><div class="nf">hardware.py</div><div class="nd">Reads RAM and auto-sizes the context window to fit — q8 KV cache + flash attention reach 128k.</div></div>
+          <div class="node"><div class="nt">llama-server manager</div><div class="nf">servers.py → llama.cpp</div><div class="nd">Launches and supervises one llama-server per tier (lazily), offloading all layers to the GPU.</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ TOOL BELT ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">03</span>
+      <h2>The tool belt</h2>
+    </div>
+    <p class="sec-intro">What the model can actually call. The <code style="font-family:var(--mono);color:var(--ink-dim)">ToolRegistry</code> assembles these per session; each runs only after the permission gate clears it.</p>
+
+    <div class="grid tools">
+      <div class="tool"><div class="th">files &amp; code</div><ul><li>read_file</li><li>write_file</li><li>edit_file</li><li>list_dir</li></ul></div>
+      <div class="tool"><div class="th">search</div><ul><li>glob</li><li>grep</li></ul></div>
+      <div class="tool"><div class="th">shell</div><ul><li>run_shell</li></ul></div>
+      <div class="tool"><div class="th">web</div><ul><li>web_search</li><li>web_fetch</li><li>browser_fetch</li><li>deep_research</li></ul></div>
+      <div class="tool"><div class="th">skills</div><ul><li>list_skills</li><li>load_skill</li></ul></div>
+      <div class="tool"><div class="th">sub-agents</div><ul><li>spawn_agent</li><li>spawn_agents</li></ul></div>
+      <div class="tool"><div class="th">interaction</div><ul><li>ask_user</li><li>notebook edit</li><li>background procs</li></ul></div>
+      <div class="tool mcp"><div class="th">mcp (external)</div><ul><li>mcp__&lt;server&gt;</li><li>__&lt;tool&gt;</li><li class="" style="color:var(--ink-faint)">folded in at start</li></ul></div>
+    </div>
+    <p class="sec-intro" style="margin:24px 0 0; font-size:.9rem;">A sub-agent is the loop again, one level down — its own clean context and step budget, returning a summary. <code style="font-family:var(--mono);color:var(--ink-dim)">spawn_agents</code> fans several out in parallel.</p>
+  </div>
+</section>
+
+<!-- ============ MODEL SYSTEM ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">04</span>
+      <h2>From file to endpoint</h2>
+    </div>
+    <p class="sec-intro">The path a model file takes to become something the loop can talk to — all automatic, all overridable.</p>
+
+    <div class="flow">
+      <div class="fstep"><div class="fn">drop in</div><div class="ft">~/.loca/models</div><div class="fd">Any <code style="font-family:var(--mono)">.gguf</code> you put here is discovered (shards grouped).</div></div>
+      <div class="fstep"><div class="fn">build tiers</div><div class="ft">small / large</div><div class="fd">1 model → one default tier; 2+ → a fast small and a powerful large.</div></div>
+      <div class="fstep"><div class="fn">size to RAM</div><div class="ft">auto_ctx</div><div class="fd">Context window fit to memory; q8 KV + flash attn unlock up to 128k.</div></div>
+      <div class="fstep"><div class="fn">serve</div><div class="ft">llama-server</div><div class="fd">Spawned lazily per tier, supervised, killed on exit.</div></div>
+      <div class="fstep"><div class="fn">talk</div><div class="ft">OpenAI API</div><div class="fd">Streaming chat + tool calls over <code style="font-family:var(--mono)">127.0.0.1</code>.</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ LAYERS ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">05</span>
+      <h2>Three layers, everywhere</h2>
+    </div>
+    <p class="sec-intro">Skills, slash commands, named sub-agents, and memory all resolve through the same three layers. Later layers win on a name clash — so a project can override anything shipped.</p>
+
+    <div class="layer l1">
+      <div><div class="lname">Built-in</div><div class="lpath">localagent/builtins/</div></div>
+      <div class="ldesc">Ships inside the package — available in <em>every</em> workspace. Lowest priority.</div>
+    </div>
+    <div class="layer l2">
+      <div><div class="lname">Global</div><div class="lpath">~/.loca/</div></div>
+      <div class="ldesc">Your machine-wide additions — apply in every project you open.</div>
+    </div>
+    <div class="layer l3">
+      <div><div class="lname">Project <span class="win">◂ wins</span></div><div class="lpath">.loca/ &amp; .claude/</div></div>
+      <div class="ldesc">Per-project files. Loca reads <code style="font-family:var(--mono)">.claude/skills</code> too, so a project authored for Claude runs as-is.</div>
+    </div>
+
+    <div class="applies">
+      <span class="lbl">applies to</span>
+      <span class="chip">skills · SKILL.md</span>
+      <span class="chip">/commands</span>
+      <span class="chip">named agents</span>
+      <span class="chip">memory · AGENTS.md</span>
+    </div>
+  </div>
+</section>
+
+<!-- ============ SUPPORTING ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">06</span>
+      <h2>Around the loop</h2>
+    </div>
+    <p class="sec-intro">Subsystems that don't drive the cycle but shape what it knows and how it behaves.</p>
+
+    <div class="grid subs">
+      <div class="node"><div class="nt">Memory</div><div class="nf">memory.py</div><div class="nd">Hierarchical AGENTS.md (global + project, with @imports) loaded into the system prompt each session.</div></div>
+      <div class="node"><div class="nt">Sessions</div><div class="nf">session.py</div><div class="nd">Save and resume conversations across runs.</div></div>
+      <div class="node"><div class="nt">Hooks</div><div class="nf">hooks.py</div><div class="nd">Lifecycle shell hooks — SessionStart, UserPromptSubmit, Pre/PostToolUse, Stop.</div></div>
+      <div class="node"><div class="nt">MCP</div><div class="nf">mcp.py</div><div class="nd">Connects external Model Context Protocol servers and proxies their tools into the registry.</div></div>
+      <div class="node"><div class="nt">Mentions</div><div class="nf">mentions.py</div><div class="nd">Expands <code style="font-family:var(--mono)">@file</code> / <code style="font-family:var(--mono)">@image</code> into a turn (images route to a vision tier).</div></div>
+      <div class="node"><div class="nt">Reasoning</div><div class="nf">reasoning.py</div><div class="nd">Streams the model's thinking (dimmed) and keeps it out of the stored conversation.</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ MODULE MAP ============ -->
+<section style="border-bottom:none;">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">07</span>
+      <h2>Module map</h2>
+    </div>
+    <p class="sec-intro">The whole of <code style="font-family:var(--mono);color:var(--ink-dim)">localagent/</code>, grouped by role. Small enough to read end to end.</p>
+
+    <div class="modmap">
+      <div class="modgrp">
+        <h4>Control plane</h4>
+        <ul>
+          <li><span class="mf">cli.py</span><span class="md">argparse, REPL, slash commands, setup flags</span></li>
+          <li><span class="mf">agent.py</span><span class="md">the loop + the session</span></li>
+          <li><span class="mf">permissions.py</span><span class="md">mode gating, rules, sandbox, plan mode</span></li>
+          <li><span class="mf">routing.py</span><span class="md">pick a tier per task</span></li>
+          <li><span class="mf">prompts.py</span><span class="md">system + sub-agent prompts</span></li>
+          <li><span class="mf">toolcalls.py</span><span class="md">recover text-form tool calls</span></li>
+          <li><span class="mf">repl.py</span><span class="md">autocomplete, toolbar, interrupts</span></li>
+        </ul>
+      </div>
+      <div class="modgrp">
+        <h4>Inference plane</h4>
+        <ul>
+          <li><span class="mf inf">llm.py</span><span class="md">client + registry, streaming, sampling</span></li>
+          <li><span class="mf inf">localmodels.py</span><span class="md">discover GGUF, family profiles</span></li>
+          <li><span class="mf inf">hardware.py</span><span class="md">RAM detect, auto-size context</span></li>
+          <li><span class="mf inf">servers.py</span><span class="md">supervise llama-server</span></li>
+          <li><span class="mf inf">config.py</span><span class="md">layered config + tier discovery</span></li>
+          <li><span class="mf inf">setup.py</span><span class="md">--init: RAM-aware download</span></li>
+          <li><span class="mf inf">download.py · provision.py</span><span class="md">--pull models · fetch llama-server</span></li>
+        </ul>
+      </div>
+      <div class="modgrp">
+        <h4>Context &amp; capabilities</h4>
+        <ul>
+          <li><span class="mf">tools/</span><span class="md">file, search, shell, web, agents, …</span></li>
+          <li><span class="mf">skills.py</span><span class="md">skill discovery layers</span></li>
+          <li><span class="mf">commands.py</span><span class="md">user /slash commands</span></li>
+          <li><span class="mf">agentdefs.py</span><span class="md">named sub-agent defs</span></li>
+          <li><span class="mf">memory.py</span><span class="md">AGENTS.md, global + project</span></li>
+          <li><span class="mf">mcp.py · hooks.py</span><span class="md">external tools · lifecycle hooks</span></li>
+          <li><span class="mf">session.py · mentions.py · reasoning.py · background.py</span><span class="md">resume · @files · thinking · procs</span></li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="legend">
+      <span><span class="sw a"></span>control plane</span>
+      <span><span class="sw t"></span>inference plane</span>
+    </div>
+    <div>Loca — local AI coding agent · architecture as of this build · see <code>docs/TECH_SPECS.md</code></div>
+  </div>
+</footer>
+
+<script>
+  // Stagger the section reveals on load (skipped under reduced-motion via CSS).
+  (function () {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    var secs = document.querySelectorAll('section');
+    secs.forEach(function (s, i) {
+      s.classList.add('reveal');
+      s.style.animationDelay = (0.04 * i) + 's';
+    });
+  })();
+</script>
