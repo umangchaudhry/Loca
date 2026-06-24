@@ -30,6 +30,9 @@ _SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$
 _PROFILES: list[tuple[tuple[str, ...], dict]] = [
     # gpt-oss (Harmony): OpenAI says temp 1.0 / top_p 1.0 and NO repetition penalty.
     (("gpt-oss", "gpt_oss"), {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0, "repeat_penalty": 1.0}),
+    # Qwen3 *thinking* / hybrid models (Qwen3-Thinking-2507, Qwen3.5/3.6) — Qwen-recommended.
+    (("qwen3-thinking", "a3b-thinking", "thinking-2507", "qwen3.6", "qwen3_6", "qwen3.5", "qwen3_5"),
+     {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}),
     # Qwen3-Coder / Qwen3 / Qwen2.5 (Qwen-recommended).
     (("qwen3-coder", "qwen3coder", "qwen3", "qwen2.5", "qwen2_5", "qwen25", "qwen"),
      {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.05}),
@@ -53,6 +56,31 @@ def profile_for(name: str) -> dict | None:
         if any(k in n for k in keys):
             return dict(prof)
     return None
+
+
+# Per-family reasoning controls, keyed off Loca's effort level (sent raw to the
+# server via extra_body) — so effort scales *real* thinking, not just tier/steps.
+#   gpt-oss: native reasoning_effort low/medium/high.
+#   thinking/hybrid models: a reasoning-token budget (llama.cpp thinking_budget_tokens),
+#     verified to change reasoning length. None = uncapped (think freely). Budgets are
+#     kept generous — very tight budgets hurt quality.
+_GPT_OSS_EFFORT = {"low": "low", "medium": "medium", "high": "high", "max": "high"}
+_THINK_BUDGET = {"low": 512, "medium": 2048, "high": 8192, "max": None}
+_THINKING_FAMILIES = (
+    "thinking", "qwen3.6", "qwen3_6", "qwen3.5", "qwen3_5",
+    "deepseek-r1", "deepseek_r1", "qwq", "nemotron", "cogito", "magistral",
+)
+
+
+def reasoning_request(name: str, effort: str) -> dict:
+    """Per-request reasoning controls for a model family at the given effort level."""
+    n = (name or "").lower()
+    if "gpt-oss" in n or "gpt_oss" in n:
+        return {"reasoning_effort": _GPT_OSS_EFFORT.get(effort, "medium")}
+    if any(k in n for k in _THINKING_FAMILIES):
+        budget = _THINK_BUDGET.get(effort, 2048)
+        return {"thinking_budget_tokens": budget} if budget is not None else {}
+    return {}
 
 
 def resolve_models_dir(models_dir: str | Path | None) -> Path:

@@ -33,12 +33,15 @@ git clone https://github.com/umangchaudhry/Loca.git && cd Loca
 available from any folder, and installs the local model engine for you — downloading it
 directly if you don't use Homebrew. You don't have to configure anything.
 
-Then grab a model and start:
+Then set Loca up for your machine and start:
 
 ```bash
-loca --pull qwen3-coder-30b    # ~18 GB — a great all-round model
-loca                           # run Loca in the current folder
+loca --init   # detects your RAM, downloads the right models, sizes context to fit
+loca          # run Loca in the current folder
 ```
+
+`loca --init` (also `/init` from inside Loca) is the easy path — it picks models by your RAM.
+To choose manually instead, use `loca --pull <name>` (see the table below).
 
 > To remove Loca later: delete the repo, the `~/.loca` folder, and `~/.local/bin/loca`.
 
@@ -46,18 +49,21 @@ loca                           # run Loca in the current folder
 
 ## Choosing a model
 
-Loca runs any **GGUF** model — you're in control of which. Pick one that fits your Mac's
-memory:
+`loca --init` picks and downloads the right models for your RAM automatically — and sizes
+each model's **context window to fit your memory** (written to your config, editable). What
+it installs per tier:
 
-| Your Mac's memory | Recommended model | Download |
-|---|---|---|
-| 16–24 GB | gpt-oss-20b (~12 GB) | `loca --pull gpt-oss-20b` |
-| 32 GB | Qwen3-Coder-30B (~18 GB) | `loca --pull qwen3-coder-30b` |
-| 48 GB | Qwen3-Coder-30B, higher quality (~25 GB) | `loca --pull qwen3-coder-30b-q6` |
-| 128 GB | gpt-oss-120b (~63 GB) | `loca --pull gpt-oss-120b` |
+| Your Mac's memory | `loca --init` installs |
+|---|---|
+| 32 GB | gpt-oss-20b |
+| 48–64 GB | gpt-oss-20b + Qwen3.6-35B-A3B |
+| 128 GB | gpt-oss-20b + gpt-oss-120b |
+| under 32 GB | not officially supported (you can still `loca --pull gpt-oss-20b` if it fits) |
 
-**Qwen3-Coder-30B** is the best all-round pick — strong at coding and reliable at using
-tools. **gpt-oss-20b** is smaller and faster, a nice companion for quick tasks.
+All recommended models are **thinking models** — you see the model reason (dimmed) before it
+acts, it's genuine reasoning (not a placeholder), and **the `/effort` level scales how much it
+actually reasons**. **Qwen3.6-35B-A3B** is the best all-round pick (hybrid thinking, strong
+agentic coding + tool use); **gpt-oss-20b** is smaller and faster.
 
 - **Bring your own:** drop any `.gguf` file into `~/.loca/models` and Loca finds it.
 - **See what you have:** `loca --models`.
@@ -89,8 +95,11 @@ before anything that changes your machine.** Type `/help` to see all commands.
   folder you don't mind losing).
 - **Plan mode** (`/plan`) — Loca investigates read-only and proposes a step-by-step plan
   before changing anything. Great for larger tasks.
-- **Effort** (`/effort low|medium|high|max`) — how thoroughly Loca investigates and
-  verifies, and which model it leans on.
+- **Effort** (`/effort low|medium|high|max`) — how thoroughly Loca works: which model it
+  leans on, how many steps it takes, and **how much it reasons** (effort scales gpt-oss's
+  reasoning level; the thinking models reason on every turn).
+- **Thinking** — the model's reasoning streams dimmed before it acts, so you can see *why*
+  it's doing something. It's genuine model reasoning, not a placeholder.
 - **Switch models** (`/model`, `/models`) — change models mid-conversation, or just say
   "use the small model."
 - **Sub-agents** — Loca spins up focused helpers to handle parts of a task, sometimes in
@@ -131,7 +140,8 @@ the [tech specs](docs/TECH_SPECS.md#configuration-reference).
   into `~/.loca/models`; check with `loca --models`.
 - **It feels slow** — the model may be bigger than your memory comfortably allows; try a
   smaller one from the table above.
-- **Odd answers, or it ignores its tools** — Qwen3-Coder is the most reliable pick; try it.
+- **Odd answers, or it ignores its tools** — Qwen3.6-35B-A3B and gpt-oss are the most
+  reliable picks; try one of those.
 
 ---
 

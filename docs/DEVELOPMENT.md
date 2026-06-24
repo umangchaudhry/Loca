@@ -47,18 +47,34 @@ this reliable on local models:
 A small cosmetic consequence: when streaming, a leaked tool call's raw text flashes by before
 recovery kicks in. Functionally fine; could be polished by buffering.
 
+### Thinking is now real, not cosmetic
+
+The `✻ Thinking…` spinner used to be the only sign of "thinking" — and with the original
+non-thinking Qwen3-Coder default, nothing actually reasoned. Two changes fixed it:
+- llama.cpp returns a model's reasoning in a separate **`reasoning_content`** field (not
+  inline `<think>`), and Loca read only `content` — so reasoning was silently dropped. We now
+  capture it (`llm.reasoning_content_of`, streamed via `on_text(text, is_reasoning=True)`) and
+  show it dimmed, kept out of stored context.
+- All shipped models are now **thinking** models: we swapped non-thinking Qwen3-Coder for a
+  thinking model — now **Qwen3.6-35B-A3B** (hybrid agentic coder); gpt-oss already reasons.
+- **Effort drives the reasoning level** (`localmodels.reasoning_request`): gpt-oss honors
+  native `reasoning_effort` low/med/high; thinking/hybrid models get a llama.cpp
+  `thinking_budget_tokens` (low 512 → high 8192, uncapped at max). Effort scales *real*
+  thinking, not a label. (Verified end-to-end: the thinking model streams a full reasoning
+  trace and still tool-calls correctly.)
+
 ### Model selection caveats (as of the 2025–2026 research)
 
 - **gpt-oss-120b's agentic tool-calling is unverified.** It fits 128 GB on size/speed, but its
   multi-step tool reliability was *not* confirmed (a vendor claim to that effect failed
-  adversarial verification). Qwen3-Coder-30B may remain the better *agent* even on a big
+  adversarial verification). Qwen3.6-35B-A3B may remain the better *agent* even on a big
   machine — validate before recommending 120b as a primary.
 - **This space moves fast.** The recommendations are from late-2025/2026 sources. Newer models
   (GLM-4.x, Qwen3-Coder-Next, Devstral 2, etc.) are credible upgrades — re-check their GGUF
   availability, sizes, and llama.cpp tool-calling before adopting. When adding one, give it a
   sampling profile (`localmodels._PROFILES`) and consider a curated `--pull` entry.
 - **Devstral-Small-24B** is a strong coder but its llama.cpp tool-calling is template-fragile
-  (documented malformed-JSON cases). Keep it secondary behind Qwen3-Coder.
+  (documented malformed-JSON cases). Keep it secondary behind Qwen3.6 / gpt-oss.
 - **gpt-oss requires `--jinja`** so its embedded Harmony template is applied; without it,
   tool calls don't work.
 
@@ -75,8 +91,11 @@ in [TECH_SPECS.md](TECH_SPECS.md#apple-silicon-memory-math).
 - **No retry/backoff** on transient model/network errors — a single blip ends the turn. A
   small retry wrapper in `llm.LLMClient.chat` would harden long sessions.
 - **Streaming + leaked tool calls** show raw markup briefly before recovery (cosmetic).
-- **Multi-RAM auto-detection** (suggesting/pulling a model sized to the machine) is
-  intentionally deferred — the models-folder design already adapts to whatever you add.
+- **Multi-RAM auto-detection** is done: `hardware.py` detects RAM, `recommend_models()`
+  tiers it (32/48/64/128 GB), and `auto_ctx()` sizes each model's context to fit. `loca --init`
+  / `/init` (`setup.py`) downloads the tier's models and writes an editable config. The
+  KV-per-token cost in `auto_ctx` is a conservative heuristic (not read from GGUF metadata) —
+  fine in practice; revisit if a model's KV is unusually large.
 - **MCP** is stdio only (no HTTP transport).
 - **Tests**: a `tests/` suite covers the critical logic (permissions, recovery parser,
   discovery/config, reasoning, memory, sessions, and the agent loop with a mock client). Run

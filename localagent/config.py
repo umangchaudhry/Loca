@@ -266,6 +266,14 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
         discovered = _autodiscover_models(data.get("models_dir") or "")
         if discovered:
             data["models"] = discovered
+            # Scale the compaction threshold to the default tier's (auto-sized)
+            # context window, unless the user set max_context_chars explicitly.
+            if "max_context_chars" not in data:
+                from .hardware import compaction_chars
+
+                default_spec = discovered.get("large") or next(iter(discovered.values()))
+                if default_spec.ctx:
+                    data["max_context_chars"] = compaction_chars(default_spec.ctx)
 
     # Only keep keys that Config actually understands.
     valid_keys = set(Config.__dataclass_fields__.keys())
@@ -274,11 +282,14 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
 
 
 def _spec_from_local(lm) -> ModelSpec:
-    """Build a managed-llama-server ModelSpec from a discovered local model."""
+    """Build a managed-llama-server ModelSpec from a discovered local model, with a
+    context window auto-sized to fit this machine's memory."""
+    from .hardware import auto_ctx
+
     prof = lm.profile()
     return ModelSpec(
         gguf=str(lm.path),
-        ctx=32768,
+        ctx=auto_ctx(lm.size),
         description=f"local GGUF · {lm.path.name} (~{lm.size_gb:.0f} GB)",
         temperature=prof.get("temperature"),
         top_p=prof.get("top_p"),

@@ -35,10 +35,12 @@ loca (CLI/REPL)
 
 ```
 localagent/
-  cli.py          argparse + REPL + slash commands + --pull/--models/--setup-llama
+  cli.py          argparse + REPL + slash commands + --init/--pull/--models/--setup-llama
   agent.py        AgentRunner (the loop, incl. tool-call recovery) + Agent (session)
-  llm.py          LLMClient (streaming + per-tier sampling) + ModelRegistry
-  localmodels.py  discover .gguf in the models folder + per-family sampling profiles
+  llm.py          LLMClient (streaming + sampling + reasoning) + ModelRegistry
+  localmodels.py  discover .gguf + per-family sampling + reasoning profiles
+  hardware.py     detect RAM; auto-size context (auto_ctx) + recommend models by tier
+  setup.py        `loca --init` / `/init`: RAM-aware download + write config
   download.py     `loca --pull`: fetch curated models from Hugging Face
   provision.py    `loca --setup-llama`: download a prebuilt llama-server (no Homebrew)
   servers.py      start/stop/supervise llama-server processes
@@ -114,7 +116,8 @@ quality. `localmodels.py` matches the model's filename to a profile, applied aut
 | Family | temperature | top_p | top_k | repeat_penalty |
 |---|---|---|---|---|
 | gpt-oss (Harmony) | 1.0 | 1.0 | – | **disabled (1.0)** |
-| Qwen3 / Qwen3-Coder / Qwen2.5 | 0.7 | 0.8 | 20 | 1.05 |
+| Qwen3-Thinking / Qwen3.5 / Qwen3.6 | 0.6 | 0.95 | 20 | – |
+| Qwen3 / Qwen2.5 | 0.7 | 0.8 | 20 | 1.05 |
 | Mistral / Devstral / Codestral | 0.15 | 1.0 | – | 1.0 |
 | GLM | 0.6 | 0.95 | – | 1.0 |
 | Llama | 0.6 | 0.9 | – | 1.0 |
@@ -123,11 +126,24 @@ quality. `localmodels.py` matches the model's filename to a profile, applied aut
 Override any of these per tier in `loca.toml` (`temperature`, `top_p`, `top_k`, `min_p`,
 `repeat_penalty`).
 
+### Reasoning / thinking
+
+All recommended models are *thinking* models, and their reasoning is shown (dimmed) and kept
+out of the stored conversation. llama.cpp returns the model's thinking in a separate
+`reasoning_content` field (not inline `<think>`); Loca streams it via `on_text(text,
+is_reasoning=True)`, and `llm.reasoning_content_of()` reads it (falling back to the SDK's
+`model_extra`). **Effort drives the reasoning level where the model supports it:**
+`localmodels.reasoning_request()` maps effort → the model's reasoning level: gpt-oss gets a
+native `reasoning_effort` (low/medium/high); thinking/hybrid models (Qwen3-Thinking, Qwen3.6,
+DeepSeek-R1, …) get a llama.cpp `thinking_budget_tokens` (low 512 → high 8192, uncapped at
+max). Both are sent raw via `extra_body`. So "effort" scales *real* thinking — verified: the
+budget changes reasoning length end-to-end.
+
 ### Tool-call recovery
 
 Small local models occasionally emit a tool call as plain *text* rather than as a structured
-call (e.g. Qwen3-Coder sometimes drops the `<tool_call>` wrapper, which the server can't
-parse). `toolcalls.recover_tool_calls()` detects the common text formats — Qwen/Hermes XML
+call (e.g. some Qwen models occasionally drop the `<tool_call>` wrapper, which the server
+can't parse). `toolcalls.recover_tool_calls()` detects the common text formats — Qwen/Hermes XML
 (`<function=…><parameter=…>`), Hermes JSON, and Mistral `[TOOL_CALLS]` — and reconstructs the
 call so the agent loop keeps working. The agent loop calls it whenever a response has no
 structured tool calls but its text looks like one. (See [DEVELOPMENT.md](DEVELOPMENT.md) for
@@ -144,14 +160,35 @@ buffers + KV cache (grows with context length) + room for the OS.
 | Memory | ~GPU budget | Comfortable model + context |
 |---|---|---|
 | 16 GB | ~12 GB | gpt-oss-20b at short context (tight) |
-| 24 GB | ~18 GB | gpt-oss-20b comfortably; Qwen3-Coder-30B Q4 is tight |
-| 32 GB | ~24 GB | Qwen3-Coder-30B Q4 (~18 GB) + headroom |
-| 48 GB | ~36 GB | Qwen3-Coder-30B Q6 (~25 GB), or both tiers loaded |
+| 24 GB | ~18 GB | gpt-oss-20b comfortably; a 30B+ model won't fit |
+| 32 GB | ~24 GB | gpt-oss-20b comfortably; Qwen3.6-35B (~22 GB) is tight |
+| 48 GB | ~36 GB | Qwen3.6-35B-A3B (~22 GB) primary; gpt-oss-20b as the fast tier |
 | 128 GB | ~96 GB | gpt-oss-120b (~63 GB) |
 
 Why these models: they're small-active **MoE** models (gpt-oss-20b is 21B with 3.6B active;
-Qwen3-Coder-30B is 30B with 3.3B active), so they're fast for their size, and they have
-reliable llama.cpp tool-calling — the single most important property for an agent.
+Qwen3.6-35B-A3B is 35B with ~3B active), so they're fast for their size, they're all
+**thinking** models, and they have reliable llama.cpp tool-calling — the most important
+property for an agent.
+
+---
+
+## Setup & auto-sizing (`/init`)
+
+Both *which models* to run and *how much context* to give them scale with the machine's
+memory, so there's nothing to hand-tune. `hardware.py`:
+
+- `total_ram_gb()` reads system RAM via `os.sysconf` (no dependency).
+- `recommend_models(ram)` → the curated set for the tier: 32 GB → gpt-oss-20b; 48–64 GB →
+  + Qwen3.6-35B; 128 GB → + gpt-oss-120b; under 32 GB is unsupported.
+- `auto_ctx(model_bytes, ram)` → a safe context window: `(0.70·RAM − weights − ~3 GB) ÷
+  ~140 KB/token`, clamped to [8k, 128k] and rounded to 4k. Conservative (under-allocates →
+  no OOM). `compaction_chars(ctx)` derives the compaction threshold (~60% of the window).
+
+`loca --init` / `/init` (`setup.py`) detects RAM, confirms, downloads the tier's models, and
+writes a global `~/.config/loca/config.toml` pinning the tiers with auto-sized `ctx` and
+`max_context_chars` — all editable by hand. Drop-in models (no config) get auto-sized the same
+way via `config._spec_from_local`, and explicit config always wins. On a fresh install with no
+models, `loca` starts into an empty state that points you to `/init`.
 
 ---
 

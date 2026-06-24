@@ -19,25 +19,19 @@ CURATED: dict[str, tuple[str, list[str] | None, str, str]] = {
         "ggml-org/gpt-oss-20b-GGUF",
         ["gpt-oss-20b-mxfp4.gguf"],
         "32GB+",
-        "~12 GB · fast MoE (21B/3.6B active), native MXFP4. Great fast/cheap tier.",
+        "~12 GB · fast thinking MoE (21B/3.6B active); effort scales its reasoning. Great fast tier.",
     ),
-    "qwen3-coder-30b": (
-        "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
-        ["Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf"],
+    "qwen3.6-35b": (
+        "unsloth/Qwen3.6-35B-A3B-GGUF",
+        ["Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"],
         "48GB",
-        "~18 GB · best local coder + most reliable tool-caller. Recommended primary.",
-    ),
-    "qwen3-coder-30b-q6": (
-        "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
-        ["Qwen3-Coder-30B-A3B-Instruct-Q6_K.gguf"],
-        "48GB",
-        "~25 GB · higher-fidelity Qwen3-Coder for 48GB (near-lossless).",
+        "~22 GB · hybrid thinking agentic-coder; effort scales its reasoning. Recommended primary.",
     ),
     "gpt-oss-120b": (
         "ggml-org/gpt-oss-120b-GGUF",
         None,  # sharded — snapshot the native MXFP4 shards
         "128GB",
-        "~63 GB · large MoE (117B/5.1B active) for 128GB machines.",
+        "~63 GB · large thinking MoE (117B/5.1B active) for 128GB machines.",
     ),
 }
 

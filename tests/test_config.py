@@ -36,7 +36,7 @@ def test_spec_from_local_applies_profile(tmp_path):
     p.write_bytes(b"x")
     spec = _spec_from_local(LocalModel(name="gpt-oss-20b", path=p, size=1))
     assert spec.temperature == 1.0 and spec.repeat_penalty == 1.0
-    assert spec.ctx == 32768
+    assert spec.ctx >= 8192 and spec.ctx % 4096 == 0  # context auto-sized to the machine
 
 
 def test_normalized_rejects_bad_mode():

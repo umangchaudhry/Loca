@@ -1,0 +1,64 @@
+"""Machine-aware sizing.
+
+Both the model context window and which models to download scale with the machine's
+memory, so a fresh ``/init`` (or drop-in models) get sensible defaults with no
+hand-tuning. All values are overridable in ``loca.toml``.
+"""
+
+from __future__ import annotations
+
+import os
+
+_GB = 1024**3
+
+# Conservative KV-cache cost per token for a 30B-class GQA model (bytes). Erring
+# high under-allocates context, which avoids OOM (the safe direction).
+_KV_PER_TOKEN = 140_000
+_GPU_FRACTION = 0.70  # macOS lets the GPU use ~75% of unified memory; leave a margin
+_COMPUTE_BUFFERS = 3 * _GB
+_NATIVE_MAX = 131_072  # cap (most modern models do ≥128k; headroom usually binds first)
+_MIN_CTX = 8192
+
+
+def total_ram_bytes() -> int:
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError, AttributeError):  # pragma: no cover
+        return 16 * _GB  # conservative fallback
+
+
+def total_ram_gb() -> int:
+    return round(total_ram_bytes() / _GB)
+
+
+def auto_ctx(model_bytes: int, total_ram: int | None = None, native_max: int = _NATIVE_MAX) -> int:
+    """A safe llama-server context size (tokens) for this model on this machine.
+
+    Budget = ~70% of RAM (the GPU's share) − model weights − compute buffers, divided
+    by a conservative per-token KV cost; clamped to [8k, native_max] and rounded to 4k.
+    """
+    total = total_ram if total_ram is not None else total_ram_bytes()
+    headroom = _GPU_FRACTION * total - model_bytes - _COMPUTE_BUFFERS
+    if headroom < _MIN_CTX * _KV_PER_TOKEN:
+        return _MIN_CTX
+    ctx = (int(headroom / _KV_PER_TOKEN) // 4096) * 4096
+    return max(_MIN_CTX, min(ctx, native_max))
+
+
+def compaction_chars(ctx_tokens: int) -> int:
+    """Char budget at which Loca compacts older turns: ~60% of the window (leaving
+    room for the system prompt, tool schemas, and the response). ~4 chars/token."""
+    return int(ctx_tokens * 4 * 0.6)
+
+
+def recommend_models(ram_gb: int | None = None) -> list[str]:
+    """Curated model names (see download.CURATED) appropriate for this much RAM.
+    Empty list => unsupported (under 32 GB)."""
+    ram = ram_gb if ram_gb is not None else total_ram_gb()
+    if ram >= 128:
+        return ["gpt-oss-20b", "gpt-oss-120b"]
+    if ram >= 48:
+        return ["gpt-oss-20b", "qwen3.6-35b"]
+    if ram >= 32:
+        return ["gpt-oss-20b"]
+    return []

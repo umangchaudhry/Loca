@@ -22,12 +22,13 @@ from .background import BackgroundManager
 from .commands import CommandManager
 from .config import Config, EFFORT_PROFILES
 from .hooks import HookManager
-from .llm import ModelRegistry
+from .llm import ModelRegistry, reasoning_content_of
 from .mcp import MCPManager
 from .permissions import PermissionManager
 from .prompts import build_named_subagent_prompt, build_subagent_prompt, build_system_prompt
 from .reasoning import ReasoningFilter, strip_reasoning
 from .routing import Router
+from .localmodels import reasoning_request
 from .toolcalls import recover_tool_calls, strip_tool_call_text
 from .servers import LlamaServerManager
 from .skills import SkillManager
@@ -109,6 +110,11 @@ class AgentRunner:
         final_text = ""
 
         show_reasoning = self.core.config.show_reasoning
+        # Per-request reasoning control derived from effort (e.g. gpt-oss
+        # reasoning_effort low/medium/high) — so effort actually scales thinking.
+        spec = self.core.models.spec(self.tier)
+        name_hint = Path(spec.gguf).name if spec.gguf else (spec.model or self.core.config.model or "")
+        reasoning = reasoning_request(name_hint, self.core.config.effort)
 
         for _ in range(max_steps):
             client = self.core.models.client(self.tier)
@@ -130,9 +136,13 @@ class AgentRunner:
             if streaming:
                 rf = ReasoningFilter()
 
-                def on_text(delta: str, _rf: ReasoningFilter = rf) -> None:
-                    _stop_spinner()  # first token → drop the spinner, show output
-                    for text, is_reason in _rf.feed(delta):
+                def on_text(delta: str, is_reasoning: bool = False, _rf: ReasoningFilter = rf) -> None:
+                    _stop_spinner()  # first token (thinking or output) → drop the spinner
+                    if is_reasoning:  # the model's thinking, surfaced separately
+                        if show_reasoning:
+                            console.print(delta, end="", style="dim", markup=False, highlight=False)
+                        return
+                    for text, is_reason in _rf.feed(delta):  # also split any inline <think>
                         if is_reason:
                             if show_reasoning:
                                 console.print(text, end="", style="dim", markup=False, highlight=False)
@@ -146,10 +156,16 @@ class AgentRunner:
                     tools=self.core.registry.schemas(self.allowed_tools),
                     stream=streaming,
                     on_text=on_text,
+                    reasoning=reasoning,
                 )
             finally:
                 _stop_spinner()  # also stops on tool-only responses and on interrupt
             self.core.record_usage(window, message.content)
+            # Non-streaming: show the model's thinking (reasoning_content) dimmed.
+            if not streaming and not self._is_sub and show_reasoning:
+                rc = reasoning_content_of(message)
+                if rc:
+                    console.print(rc, style="dim", markup=False, highlight=False)
             if streaming and rf is not None:
                 for text, is_reason in rf.flush():
                     if is_reason and show_reasoning:
@@ -367,6 +383,21 @@ class Agent:
         self.models._clients.pop(tier, None)
         self.main.tier = tier
         return tier
+
+    def reload_models(self) -> None:
+        """Re-read config from disk (e.g. after /init wrote one) and rebuild the
+        model registry + tiers in place, so the running session picks up new models."""
+        from .config import load_config
+
+        cfg = load_config()
+        for field in ("models", "default_tier", "router_tier", "routing_mode",
+                      "max_context_chars", "models_dir"):
+            setattr(self.config, field, getattr(cfg, field))
+        self.models = ModelRegistry(self.config)
+        self.models.server_manager = self.llama
+        self.router.registry = self.models
+        self.main.tier = self.models.default_tier()
+        self.refresh_system()
 
     @property
     def messages(self) -> list[dict[str, Any]]:

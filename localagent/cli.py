@@ -11,7 +11,7 @@ from rich.panel import Panel
 
 from . import __version__, download, repl, session as sessions
 from .agent import Agent
-from .config import VALID_EFFORT, VALID_MODES, VALID_ROUTING, load_config, write_starter_config
+from .config import VALID_EFFORT, VALID_MODES, VALID_ROUTING, load_config
 from .localmodels import discover, resolve_models_dir
 from .mentions import build_turn_content
 
@@ -25,6 +25,7 @@ Type a request, or [bold]/[/bold] for commands. [dim]Shift+Tab cycles mode · Es
 HELP = """\
 [bold]Commands[/bold]
   /help            Show this help
+  /init            Download + configure models for this machine (by RAM)
   /mode [m]        Show or set permission mode: ask | allowlist | auto
   /plan [on|off]   Toggle read-only plan mode
   /effort [level]  Show or set effort: low | medium | high | max
@@ -64,7 +65,7 @@ You can also just ask in plain English, e.g. "use the small model" or
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="loca", description="Local AI coding agent.")
     p.add_argument("--version", action="version", version=f"loca {__version__}")
-    p.add_argument("--init", action="store_true", help="Write a starter loca.toml and exit.")
+    p.add_argument("--init", action="store_true", help="Set up models for this machine (RAM-aware) + write config, then exit.")
     p.add_argument("--model", help="Model id to use (overrides config).")
     p.add_argument("--base-url", dest="base_url", help="OpenAI-compatible base URL.")
     p.add_argument("--mode", choices=VALID_MODES, help="Permission mode.")
@@ -240,6 +241,12 @@ def _slash(agent: Agent, line: str) -> bool:
         console.print("[bold]MCP servers[/bold]\n" + agent.mcp.describe())
     elif cmd == "/agents":
         console.print("[bold]Named sub-agents[/bold]\n" + agent.agentdefs.catalog())
+    elif cmd == "/init":
+        from . import setup
+
+        if setup.run_init(console, agent.config.models_dir):
+            agent.reload_models()
+            console.print(f"[dim]Loaded — default tier: {agent.models.default_tier()}.[/dim]")
     elif cmd == "/clear":
         agent.clear()
         console.print("[dim]Conversation cleared.[/dim]")
@@ -312,9 +319,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
     if args.init:
-        path = write_starter_config()
-        console.print(f"Wrote starter config to [green]{path}[/green]. Edit it to taste.")
-        return 0
+        from . import setup
+
+        cfg = load_config({"models_dir": args.models_dir} if args.models_dir else None)
+        return 0 if setup.run_init(console, cfg.models_dir) else 1
 
     if args.setup_llama:
         from . import provision
@@ -380,23 +388,28 @@ def main(argv: list[str] | None = None) -> int:
     # Resolve the default tier's model now so we fail fast with a friendly message.
     # For a managed local gguf, defer starting llama-server until the first message
     # (keeps startup instant); just sanity-check the file is present.
+    needs_setup = False
+    setup_hint = (
+        "No models yet — run [cyan]/init[/cyan] (or [cyan]loca --init[/cyan]) to set up for "
+        "your machine, [cyan]loca --pull <name>[/cyan], or drop a .gguf in "
+        f"{resolve_models_dir(config.models_dir)}."
+    )
     default_spec = agent.models.spec(agent.models.default_tier())
     if default_spec.gguf:
         gguf_path = Path(default_spec.gguf).expanduser()
-        if not gguf_path.is_file():
-            console.print(f"[red]Model file not found: {gguf_path}[/red]")
-            console.print(
-                f"[dim]Drop a .gguf in {resolve_models_dir(config.models_dir)}, "
-                "or run `loca --pull <name>`.[/dim]"
-            )
-            return 1
-        model = f"{gguf_path.name} (llama.cpp · loads on first message)"
+        if gguf_path.is_file():
+            model = f"{gguf_path.name} (llama.cpp · loads on first message)"
+        else:
+            model, needs_setup = "(none yet)", True
     else:
         try:
             model = agent.models.client().resolve_model()
-        except Exception as exc:
-            console.print(f"[red]{exc}[/red]")
-            return 1
+        except Exception:
+            model, needs_setup = "(none yet)", True
+
+    if needs_setup and args.prompt:  # non-interactive can't recover from an empty state
+        console.print(f"[red]{setup_hint}[/red]")
+        return 1
 
     start = agent.hooks.run("SessionStart", payload={"workspace": str(agent.workspace)})
     if start.output:
@@ -413,6 +426,8 @@ def main(argv: list[str] | None = None) -> int:
                 border_style="cyan",
             )
         )
+        if needs_setup:
+            console.print(f"[yellow]{setup_hint}[/yellow]")
         _interactive(agent)
         return 0
     finally:
