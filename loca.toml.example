@@ -48,10 +48,25 @@ allowlist = [
 
 # --- Workspace / capabilities ---
 workspace = "."                 # directory the agent operates in
-skills_dir = "skills"           # relative to workspace, or absolute
+# Skills are <name>/SKILL.md folders. Discovered (later wins) from: bundled built-ins,
+# ~/.loca/skills (global), .claude/skills (Claude-compatible project skills), and
+# skills_dir below. Invoke a skill with /<skill-name> [args] or let Loca pick it by task.
+skills_dir = ".loca/skills"     # relative to workspace, or absolute
 commands_dir = ".loca/commands" # user-defined /slash commands (*.md)
+agents_dir = ".loca/agents"     # named sub-agent definitions (*.md)
 memory_file = "AGENTS.md"       # persistent memory loaded each session
-enable_web = true               # web_fetch / web_search tools
+enable_web = true               # web_search / web_fetch / browser_fetch tools
+
+# --- Web search backend ------------------------------------------------------
+# "auto" uses the first keyed provider whose key is present (Tavily > Brave > SerpAPI),
+# else keyless DuckDuckGo. Keyed providers are far more reliable for heavy research and
+# avoid DuckDuckGo's rate limits. Keys may be set here or via env (TAVILY_API_KEY, etc.).
+search_provider = "auto"        # auto | duckduckgo | tavily | brave | serpapi
+# tavily_api_key = ""
+# brave_api_key = ""
+# serpapi_api_key = ""
+# browser_fetch (JavaScript rendering) needs Playwright:
+#   pip install playwright && python -m playwright install chromium
 
 # --- Lifecycle hooks (OPTIONAL) ---------------------------------------------
 # Run shell commands at: SessionStart, UserPromptSubmit, PreToolUse,
@@ -101,6 +116,15 @@ enable_web = true               # web_fetch / web_search tools
 # llama_server_bin = "llama-server"
 # llama_server_timeout = 180       # seconds to wait for a model to load
 # llama_server_args = []           # extra args applied to every managed server
+#
+# Context window: Loca auto-sizes each managed server's context to fit this machine's
+# memory. Quantizing the KV cache (default q8_0) ~halves its per-token memory vs f16,
+# which roughly DOUBLES the context that fits — this is how a 30B+ model reaches ~128k
+# on a 48GB Mac (the same trick LM Studio uses). flash_attn must be on for a quantized
+# cache; "auto" enables it whenever the cache is quantized.
+# kv_cache_type = "q8_0"           # f16 | q8_0 | q5_1 | q5_0 | q4_1 | q4_0
+# flash_attn = "auto"              # auto | on | off
+# Per-tier `ctx` still overrides the auto-sized value when you want a specific window.
 #
 # [models.large]
 # gguf = "/Users/me/models/Qwen3-30B-A3B-Q4_K_M.gguf"

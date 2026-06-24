@@ -7,11 +7,22 @@ import io
 import sys
 from types import SimpleNamespace
 
+import pytest
 from rich.console import Console
 
 from localagent.tools import web
 from localagent.tools import agents as ag
 import localagent.repl as repl
+
+
+@pytest.fixture(autouse=True)
+def _reset_search_cfg():
+    """Keep search-provider state from leaking between tests (it's a module global)."""
+    saved = dict(web._SEARCH_CFG)
+    web._SEARCH_CFG.update({"provider": "duckduckgo", "tavily": "", "brave": "", "serpapi": ""})
+    yield
+    web._SEARCH_CFG.clear()
+    web._SEARCH_CFG.update(saved)
 
 
 def make_ctx(core=None, max_chars=16000):
@@ -57,6 +68,81 @@ def test_search_falls_back_on_library_error(monkeypatch):
     monkeypatch.setattr(web, "_search_library", boom)
     monkeypatch.setattr(web, "_search_html", lambda q, n: [{"title": "H", "href": "u", "body": ""}])
     assert web._search("q", 3)[0]["title"] == "H"
+
+
+# --- search providers -------------------------------------------------------
+
+def test_apply_search_config_auto_picks_keyed_provider():
+    cfg = SimpleNamespace(
+        search_provider="auto", tavily_api_key="tav-key", brave_api_key="", serpapi_api_key=""
+    )
+    web.apply_search_config(cfg)
+    assert web._SEARCH_CFG["provider"] == "tavily" and web._SEARCH_CFG["tavily"] == "tav-key"
+
+
+def test_apply_search_config_defaults_to_duckduckgo(monkeypatch):
+    for var in ("TAVILY_API_KEY", "BRAVE_API_KEY", "SERPAPI_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    cfg = SimpleNamespace(
+        search_provider="auto", tavily_api_key="", brave_api_key="", serpapi_api_key=""
+    )
+    web.apply_search_config(cfg)
+    assert web._SEARCH_CFG["provider"] == "duckduckgo"
+
+
+def test_search_uses_keyed_provider(monkeypatch):
+    web._SEARCH_CFG.update(provider="tavily", tavily="k")
+    monkeypatch.setattr(
+        web, "_search_tavily",
+        lambda q, n, key: [{"title": "T", "href": "https://t.example", "body": "from tavily"}],
+    )
+    # If the keyed provider works, DuckDuckGo must not be consulted.
+    monkeypatch.setattr(web, "_search_library", lambda q, n: [{"title": "DDG", "href": "x", "body": ""}])
+    out = web._search("q", 3)
+    assert out and out[0]["body"] == "from tavily"
+
+
+def test_search_falls_back_when_keyed_provider_errors(monkeypatch):
+    web._SEARCH_CFG.update(provider="brave", brave="k")
+
+    def boom(q, n, key):
+        raise RuntimeError("402 quota")
+
+    monkeypatch.setattr(web, "_search_brave", boom)
+    monkeypatch.setattr(web, "_search_library", lambda q, n: [{"title": "DDG", "href": "u", "body": ""}])
+    out = web._search("q", 3)
+    assert out and out[0]["title"] == "DDG"  # degraded to DuckDuckGo, didn't crash
+
+
+def test_search_tavily_parses_results(monkeypatch):
+    payload = {"results": [{"title": "A", "url": "https://a", "content": "body A"}]}
+    monkeypatch.setattr(
+        web.httpx, "post",
+        lambda *a, **k: SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None),
+    )
+    out = web._search_tavily("q", 5, "key")
+    assert out == [{"title": "A", "href": "https://a", "body": "body A"}]
+
+
+def test_search_brave_parses_results(monkeypatch):
+    payload = {"web": {"results": [{"title": "B", "url": "https://b", "description": "snip"}]}}
+    monkeypatch.setattr(
+        web.httpx, "get",
+        lambda *a, **k: SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None),
+    )
+    out = web._search_brave("q", 5, "key")
+    assert out == [{"title": "B", "href": "https://b", "body": "snip"}]
+
+
+# --- browser_fetch ----------------------------------------------------------
+
+def test_browser_fetch_degrades_without_playwright(monkeypatch):
+    # Force the "Playwright not importable" path (hermetic — no browser, no network):
+    # the tool must return a helpful install hint, never raise.
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    out = web._browser_fetch({"url": "https://example.com"}, make_ctx())
+    assert isinstance(out, str) and "playwright" in out.lower()
 
 
 # --- deep_research ----------------------------------------------------------
@@ -155,5 +241,5 @@ def test_ask_user_dismissed(monkeypatch):
 def test_research_and_ask_tools_registered(make_agent):
     agent = make_agent()
     names = agent.registry.names()
-    for t in ("ask_user", "web_search", "web_fetch", "deep_research"):
+    for t in ("ask_user", "web_search", "web_fetch", "browser_fetch", "deep_research"):
         assert t in names

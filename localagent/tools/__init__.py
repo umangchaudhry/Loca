@@ -21,6 +21,7 @@ def build_registry(ctx: ToolContext) -> ToolRegistry:
     registry.add_many(skills_tools.TOOLS)
     registry.add_many(agents.TOOLS)
     if ctx.config.enable_web:
+        web.apply_search_config(ctx.config)  # resolve search provider + keys
         registry.add_many(web.TOOLS)
     return registry
 

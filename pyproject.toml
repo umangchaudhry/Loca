@@ -16,6 +16,9 @@ dependencies = [
 
 [project.optional-dependencies]
 web = ["beautifulsoup4>=4.12.0", "ddgs>=6.0.0"]
+# browser_fetch renders JavaScript pages in headless Chromium. After installing,
+# run once:  python -m playwright install chromium
+browser = ["playwright>=1.40.0"]
 pdf = ["pypdf>=4.0.0"]
 dev = ["pytest>=8.0"]
 

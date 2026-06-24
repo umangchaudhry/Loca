@@ -131,6 +131,13 @@ class Config:
     llama_server_bin: str = "llama-server"
     llama_server_timeout: int = 180  # seconds to wait for a model to load
     llama_server_args: list[str] = field(default_factory=list)  # extra args for all servers
+    # KV-cache element type for managed servers (llama.cpp -ctk/-ctv). Quantizing the
+    # cache (q8_0 ≈ half the memory of f16, negligible quality loss) roughly doubles the
+    # context that fits in memory — this is what lets a 30B+ model reach 128k on a Mac.
+    kv_cache_type: str = "q8_0"  # f16 | q8_0 | q5_1 | q5_0 | q4_1 | q4_0
+    # Flash attention (llama.cpp -fa). Required for a quantized KV cache. "auto" turns it
+    # on automatically whenever kv_cache_type is quantized; force with "on"/"off".
+    flash_attn: str = "auto"  # auto | on | off
     effort: str = "medium"  # low | medium | high | max — global effort dial
     plan_mode: bool = False  # start in read-only plan mode
     stream: bool = True  # stream model output token-by-token
@@ -158,11 +165,21 @@ class Config:
     # User-controlled folder of downloaded .gguf models (empty => ~/.loca/models).
     # Drop GGUFs here and Loca auto-discovers them; see localmodels.py.
     models_dir: str = ""
-    skills_dir: str = "skills"  # relative to workspace (or absolute)
+    # Skills are discovered (highest priority last) from the bundled built-ins, the
+    # global ~/.loca/skills, the project's .claude/skills (Claude-compatible), and
+    # `skills_dir` (.loca/skills natively). Each holds <name>/SKILL.md folders.
+    skills_dir: str = ".loca/skills"  # relative to workspace (or absolute)
     commands_dir: str = ".loca/commands"  # user-defined slash commands
     agents_dir: str = ".loca/agents"  # named sub-agent definitions
     memory_file: str = "AGENTS.md"  # persistent project memory, loaded each session
     enable_web: bool = True
+    # Web search backend. "auto" uses the first keyed provider with an API key present
+    # (Tavily > Brave > SerpAPI), else falls back to keyless DuckDuckGo. Keys may be set
+    # here or via env (TAVILY_API_KEY / BRAVE_API_KEY / SERPAPI_API_KEY).
+    search_provider: str = "auto"  # auto | duckduckgo | tavily | brave | serpapi
+    tavily_api_key: str = ""
+    brave_api_key: str = ""
+    serpapi_api_key: str = ""
     hooks: list[dict] = field(default_factory=list)  # lifecycle shell hooks
     mcp_servers: dict[str, dict] = field(default_factory=dict)  # external MCP servers
 
@@ -241,6 +258,7 @@ def _apply_env(data: dict[str, Any]) -> dict[str, Any]:
         "LOCA_MODELS_DIR": "models_dir",
         "LOCA_SKILLS_DIR": "skills_dir",
         "LOCA_MEMORY_FILE": "memory_file",
+        "LOCA_SEARCH_PROVIDER": "search_provider",
     }
     for env_key, field_name in env_map.items():
         val = os.environ.get(env_key)
@@ -269,7 +287,9 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
     # in the models directory and build tiers from them (user drops files; Loca
     # picks them up). Explicit [models.*] config always wins over discovery.
     if not data.get("models"):
-        discovered = _autodiscover_models(data.get("models_dir") or "")
+        discovered = _autodiscover_models(
+            data.get("models_dir") or "", data.get("kv_cache_type", "q8_0")
+        )
         if discovered:
             data["models"] = discovered
             # Scale the compaction threshold to the default tier's (auto-sized)
@@ -287,15 +307,16 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
     return Config(**filtered).normalized()
 
 
-def _spec_from_local(lm) -> ModelSpec:
+def _spec_from_local(lm, kv_cache_type: str = "q8_0") -> ModelSpec:
     """Build a managed-llama-server ModelSpec from a discovered local model, with a
-    context window auto-sized to fit this machine's memory."""
-    from .hardware import auto_ctx
+    context window auto-sized to fit this machine's memory. The KV-cache type matters:
+    a quantized cache (the default) costs less memory per token, so more context fits."""
+    from .hardware import auto_ctx, kv_bytes_per_token
 
     prof = lm.profile()
     return ModelSpec(
         gguf=str(lm.path),
-        ctx=auto_ctx(lm.size),
+        ctx=auto_ctx(lm.size, bytes_per_token=kv_bytes_per_token(kv_cache_type)),
         description=f"local GGUF · {lm.path.name} (~{lm.size_gb:.0f} GB)",
         temperature=prof.get("temperature"),
         top_p=prof.get("top_p"),
@@ -305,7 +326,7 @@ def _spec_from_local(lm) -> ModelSpec:
     )
 
 
-def _autodiscover_models(models_dir: str) -> dict[str, ModelSpec]:
+def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[str, ModelSpec]:
     """Turn GGUFs in the models directory into tiers (empty dict if none found).
 
     One model => a single "default" tier. Two or more => a "small" tier (the
@@ -318,8 +339,11 @@ def _autodiscover_models(models_dir: str) -> dict[str, ModelSpec]:
     if not found:
         return {}
     if len(found) == 1:
-        return {"default": _spec_from_local(found[0])}
-    return {"small": _spec_from_local(found[0]), "large": _spec_from_local(found[-1])}
+        return {"default": _spec_from_local(found[0], kv_cache_type)}
+    return {
+        "small": _spec_from_local(found[0], kv_cache_type),
+        "large": _spec_from_local(found[-1], kv_cache_type),
+    }
 
 
 STARTER_CONFIG = """\
@@ -361,9 +385,27 @@ max_output_chars = 16000
 
 # --- Workspace / capabilities ---
 workspace = "."
-skills_dir = "skills"
+# Skills are <name>/SKILL.md folders. Loca discovers them from the bundled built-ins,
+# ~/.loca/skills (global), the project's .claude/skills (Claude-compatible), and
+# skills_dir below (.loca/skills) — later layers win. Invoke a skill as /<skill-name>
+# or just describe the task and Loca loads the matching skill on its own.
+skills_dir = ".loca/skills"
 memory_file = "AGENTS.md"
 enable_web = true
+
+# --- Web search backend ------------------------------------------------------
+# "auto" uses the first keyed provider whose key is set (Tavily > Brave > SerpAPI),
+# else keyless DuckDuckGo. Keys can live here or in env (TAVILY_API_KEY, etc.).
+# search_provider = "auto"        # auto | duckduckgo | tavily | brave | serpapi
+# tavily_api_key = ""
+# brave_api_key = ""
+# serpapi_api_key = ""
+
+# --- Managed local inference (context window) --------------------------------
+# Quantizing the KV cache (q8_0) ~halves its memory vs f16, so a big model reaches
+# ~128k context on a memory-bound Mac. flash_attn = "auto" enables it when needed.
+# kv_cache_type = "q8_0"          # f16 | q8_0 | q5_1 | q5_0 | q4_1 | q4_0
+# flash_attn = "auto"             # auto | on | off
 
 # --- Lifecycle hooks (OPTIONAL) ---------------------------------------------
 # Run a shell command at lifecycle events. A PostToolUse hook on edits is a cheap

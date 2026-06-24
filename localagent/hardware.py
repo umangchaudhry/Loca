@@ -11,13 +11,34 @@ import os
 
 _GB = 1024**3
 
-# Conservative KV-cache cost per token for a 30B-class GQA model (bytes). Erring
-# high under-allocates context, which avoids OOM (the safe direction).
+# Conservative KV-cache cost per token for a 30B-class GQA model at f16 (bytes).
+# Erring high under-allocates context, which avoids OOM (the safe direction).
 _KV_PER_TOKEN = 140_000
 _GPU_FRACTION = 0.70  # macOS lets the GPU use ~75% of unified memory; leave a margin
 _COMPUTE_BUFFERS = 3 * _GB
 _NATIVE_MAX = 131_072  # cap (most modern models do ≥128k; headroom usually binds first)
 _MIN_CTX = 8192
+
+# KV-cache cost per token scales with the cache element type. Quantizing the cache
+# (q8_0 ≈ half of f16, q4_0 ≈ a third) is what lets a big model reach 128k on a
+# memory-bound Mac — it's how LM Studio gets there too (flash attention + q8 KV).
+# Values are the f16 baseline scaled by the type's bytes-per-element (with a margin).
+_KV_PER_TOKEN_BY_TYPE = {
+    "f32": 280_000,
+    "f16": _KV_PER_TOKEN,
+    "bf16": _KV_PER_TOKEN,
+    "q8_0": 75_000,
+    "q5_1": 56_000,
+    "q5_0": 52_000,
+    "q4_1": 46_000,
+    "q4_0": 42_000,
+}
+
+
+def kv_bytes_per_token(cache_type: str | None) -> int:
+    """Per-token KV-cache cost (bytes) for a llama.cpp cache element type.
+    Unknown/empty types fall back to the conservative f16 baseline."""
+    return _KV_PER_TOKEN_BY_TYPE.get((cache_type or "f16").lower(), _KV_PER_TOKEN)
 
 
 def total_ram_bytes() -> int:
@@ -31,17 +52,24 @@ def total_ram_gb() -> int:
     return round(total_ram_bytes() / _GB)
 
 
-def auto_ctx(model_bytes: int, total_ram: int | None = None, native_max: int = _NATIVE_MAX) -> int:
+def auto_ctx(
+    model_bytes: int,
+    total_ram: int | None = None,
+    native_max: int = _NATIVE_MAX,
+    bytes_per_token: int = _KV_PER_TOKEN,
+) -> int:
     """A safe llama-server context size (tokens) for this model on this machine.
 
     Budget = ~70% of RAM (the GPU's share) − model weights − compute buffers, divided
-    by a conservative per-token KV cost; clamped to [8k, native_max] and rounded to 4k.
+    by the per-token KV cost; clamped to [8k, native_max] and rounded to 4k. Pass a
+    lower ``bytes_per_token`` (see :func:`kv_bytes_per_token`) when the KV cache is
+    quantized — that's what unlocks 128k on a big model on a memory-bound machine.
     """
     total = total_ram if total_ram is not None else total_ram_bytes()
     headroom = _GPU_FRACTION * total - model_bytes - _COMPUTE_BUFFERS
-    if headroom < _MIN_CTX * _KV_PER_TOKEN:
+    if headroom < _MIN_CTX * bytes_per_token:
         return _MIN_CTX
-    ctx = (int(headroom / _KV_PER_TOKEN) // 4096) * 4096
+    ctx = (int(headroom / bytes_per_token) // 4096) * 4096
     return max(_MIN_CTX, min(ctx, native_max))
 
 

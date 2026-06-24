@@ -80,6 +80,10 @@ def build_session(agent, console):
             options = dict(BUILTIN_COMMANDS)
             for c in agent.commands.all():
                 options[c.name] = c.description
+            # Skills are slash-invocable too; commands above win on a name clash.
+            for s in agent.skills.all():
+                desc = s.description.strip().replace("\n", " ")
+                options.setdefault(s.name, f"skill — {desc[:60]}" if desc else "skill")
             for name in agent.mcp.prompt_names():
                 options.setdefault(name, "MCP prompt")
             for name, meta in sorted(options.items()):

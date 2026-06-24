@@ -138,10 +138,16 @@ Residual caveats on work already shipped:
 - **Image reading** needs a configured vision model (`mmproj` or `vision_tier`); otherwise
   `read_file` reports the image can't be viewed rather than loading it.
 - **Streaming + leaked tool calls** show raw markup briefly before recovery (cosmetic).
-- **`auto_ctx`** KV-per-token cost is a conservative heuristic (not read from GGUF metadata) —
-  fine in practice; revisit if a model's KV is unusually large.
+- **`auto_ctx`** KV-per-token cost is a conservative heuristic keyed off the cache type
+  (`kv_bytes_per_token`), not read from GGUF metadata. The default `kv_cache_type = "q8_0"`
+  (+ `flash_attn` auto) roughly doubles the context that fits vs f16; revisit if a model's KV
+  is unusually large, or set `kv_cache_type = "f16"` for maximum cache fidelity.
+- **`browser_fetch`** needs the optional `playwright` extra plus a one-time
+  `python -m playwright install chromium`; without it the tool returns an install hint.
+- **Keyed web search** (Tavily/Brave/SerpAPI) needs an API key in config or env; with none
+  set, `search_provider = "auto"` falls back to keyless (rate-limited) DuckDuckGo.
 
-**Tests**: the `tests/` suite (96 tests) covers permissions, the recovery parser,
+**Tests**: the `tests/` suite (112 tests) covers permissions, the recovery parser,
 discovery/config, reasoning, memory, sessions, retries, multimodal read, grounding, markdown
 rendering, built-in skills/agents, and the agent loop with a mock client. Run with `pytest`.
 Add tests alongside new behavior, especially anything touching permissions or tool-call parsing.
@@ -159,7 +165,8 @@ Add tests alongside new behavior, especially anything touching permissions or to
 - **Add a curated `--pull` model** — add an entry to `CURATED` in `download.py` (HF repo +
   filename(s) + RAM tier + blurb).
 - **Add a skill / command / named agent** — drop a markdown file in the global (`~/.loca/…`)
-  or project (`./skills`, `./.loca/commands`, `./.loca/agents`) layer; no code needed. To
+  or project (`./.loca/skills`, `./.loca/commands`, `./.loca/agents`; skills + commands are
+  also read from `./.claude/…` for Claude compatibility) layer; no code needed. To
   ship one *with Loca* (available in every workspace), add it under `localagent/builtins/`
   (`skills/<name>/SKILL.md` or `agents/<name>.md`) — that's the lowest-priority layer, so
   global/project files of the same name still override it. A skill can bundle a helper script

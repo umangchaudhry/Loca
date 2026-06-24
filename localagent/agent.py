@@ -301,16 +301,24 @@ class Agent:
         # a global (~/.loca) or project file with the same name overrides them.
         builtins = Path(__file__).resolve().parent / "builtins"
 
-        def _layers(rel: str, global_sub: str, builtin_sub: str | None = None) -> list[Path]:
+        def _layers(
+            rel: str, global_sub: str, builtin_sub: str | None = None, claude_sub: str | None = None
+        ) -> list[Path]:
             project = Path(rel)
             if not project.is_absolute():
                 project = self.workspace / project
             layers = [builtins / builtin_sub] if builtin_sub else []
-            layers += [loca_home / global_sub, project]
+            layers.append(loca_home / global_sub)
+            # Claude-compatible project layer (.claude/skills, .claude/commands): Loca
+            # follows the same folder layout, so it can run a project authored for Claude
+            # with no config. The native .loca layer (project) is added last so it wins.
+            if claude_sub:
+                layers.append(self.workspace / ".claude" / claude_sub)
+            layers.append(project)
             return layers
 
-        self.skills = SkillManager(_layers(config.skills_dir, "skills", "skills"))
-        self.commands = CommandManager(_layers(config.commands_dir, "commands"))
+        self.skills = SkillManager(_layers(config.skills_dir, "skills", "skills", claude_sub="skills"))
+        self.commands = CommandManager(_layers(config.commands_dir, "commands", claude_sub="commands"))
         self.agentdefs = AgentDefManager(_layers(config.agents_dir, "agents", "agents"))
         self.hooks = HookManager(config.hooks, self.console, self.workspace)
         self.background = BackgroundManager(self.workspace)
@@ -531,6 +539,32 @@ class Agent:
         result = self.main.run(user_input)
         self.hooks.run("Stop", payload={"final": result[:2000]})
         return result
+
+    def run_skill(self, name: str, arg: str) -> str:
+        """Invoke a skill by name (the /<skill-name> path): load its full instructions
+        inline, substitute $ARGUMENTS / $1..$9 with the given args, and run a turn that
+        follows them. This is the explicit counterpart to the model deciding to pull a
+        skill in itself via the load_skill tool (intelligent invocation)."""
+        import shlex
+
+        skill = self.skills.get(name)
+        if skill is None:
+            self.console.print(f"[red]No skill named '{name}'.[/red]")
+            return ""
+        body = skill.body.replace("$ARGUMENTS", arg)
+        try:
+            parts = shlex.split(arg)
+        except ValueError:
+            parts = arg.split()
+        for i in range(1, 10):
+            body = body.replace(f"${i}", parts[i - 1] if i <= len(parts) else "")
+        prompt = (
+            f"Use the '{skill.name}' skill (invoked via /{skill.name}).\n"
+            f"Skill directory: {skill.dir}\n"
+            f"Arguments: {arg or '(none)'}\n\n"
+            f"Follow these instructions:\n\n{body}"
+        )
+        return self.run_turn(prompt)
 
     # -- sub-agents ------------------------------------------------------
     def current_depth(self) -> int:

@@ -106,9 +106,14 @@ before anything that changes your machine.** Type `/help` to see all commands.
   parallel. It ships with three built-in ones — `explore` (read-only code search), `plan`
   (design an approach), and `general` (do a self-contained chunk end-to-end) — and you can
   add your own in `.loca/agents/`. (`/agents`)
-- **Skills** — task-specific instructions Loca loads on demand when a task matches. Several
-  ship built-in (code review, security review, verify-a-change, PR review, changelog,
-  document-the-codebase, …); add your own as `skills/<name>/SKILL.md`. (`/skills`)
+- **Skills** — task-specific instructions Loca loads on demand when a task matches, or that
+  you run explicitly as `/<skill-name> [args]`. Several ship built-in (code review, security
+  review, verify-a-change, PR review, changelog, document-the-codebase, …); add your own as
+  `.loca/skills/<name>/SKILL.md`. Loca also reads a project's `.claude/skills/`, so it runs a
+  project authored for Claude with no setup. (`/skills`)
+- **Web research** — `web_search` (keyless DuckDuckGo, or a keyed Tavily/Brave/SerpAPI
+  provider for heavier work), `web_fetch` (fast static HTML), and `browser_fetch` (renders
+  JavaScript pages — interactive directories, single-page apps — via headless Chromium).
 - **Memory** — keep project notes and rules in an **`AGENTS.md`** file; Loca reads it every
   session. A global `~/.loca/AGENTS.md` applies everywhere, and a per-project `AGENTS.md`
   adds to it.
