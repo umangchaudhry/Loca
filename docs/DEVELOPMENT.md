@@ -63,6 +63,27 @@ non-thinking Qwen3-Coder default, nothing actually reasoned. Two changes fixed i
   thinking, not a label. (Verified end-to-end: the thinking model streams a full reasoning
   trace and still tool-calls correctly.)
 
+### Compensate for weak models in the harness, not just the prompt
+
+The tool-call recovery parser taught the general lesson: a smaller local model fails in ways
+a frontier model doesn't, and the most reliable place to fix that is the harness, not more
+prompt text it may ignore. Recent work applies that philosophy:
+
+- **Retries** (`llm.LLMClient`) — transient `llama-server` blips no longer end a turn;
+  streamed responses only retry before the first token so output never duplicates.
+- **Read-before-edit grounding** (`tools/files.py`, `ToolContext.seen_files`) — the model
+  can't `edit_file`/overwrite a file it hasn't read this session, so it can't act on an
+  imagined version of a file. `require_read_before_edit` toggles it.
+- **Multimodal `read_file`** — PDFs → text (`pypdf`), images → loaded for a vision model
+  (auto-routing to `vision_tier`). Lets the agent read specs/screenshots mid-task.
+- **Markdown rendering** (`render_markdown`) — answers render via `rich.markdown`.
+- **Built-in skills + named agents** (`localagent/builtins/`) — shipped in the package and
+  loaded as a base layer, so they work in every workspace, not just this repo. Includes the
+  `explore`/`plan`/`general` agents and verification/security/PR-review/etc. skills.
+- **Verification + planning scaffolding** — the system prompt now carries a "definition of
+  done" (verify before claiming success) and a nudge to use `update_todos` for multi-step
+  work, backed by the `verify` skill.
+
 ### Model selection caveats (as of the 2025–2026 research)
 
 - **gpt-oss-120b's agentic tool-calling is unverified.** It fits 128 GB on size/speed, but its
@@ -88,19 +109,42 @@ in [TECH_SPECS.md](TECH_SPECS.md#apple-silicon-memory-math).
 
 ## Known limitations / TODO
 
-- **No retry/backoff** on transient model/network errors — a single blip ends the turn. A
-  small retry wrapper in `llm.LLMClient.chat` would harden long sessions.
+Gaps still worth closing, roughly in priority order (this is the live to-do list for
+narrowing the gap with a frontier coding agent):
+
+- **More built-in skills** — `simplify`/refactor, `debug`, and `test-writing` would round out
+  the library. Cheap: markdown in `localagent/builtins/skills/`, the mechanism already ships.
+- **Worktree isolation for parallel edits** — `spawn_agents` agents share the filesystem, so
+  two concurrent file-mutating sub-agents can corrupt each other. Top *correctness* gap.
+- **Edit checkpoint / undo** — a bad edit from a weak model has no rollback but git; a
+  per-turn snapshot (and a `/undo`) would be a real safety net.
+- **Completion bell / notification** — local models are slow and nothing signals a turn
+  finished.
+- **Stronger `grep`** — `tools/search.py` is a pure-Python line scanner: no ripgrep speed, no
+  `-A/-B/-C` context, and it ignores `.gitignore` (only a hardcoded skip-list).
+- **Background/async sub-agents + messaging**, and **structured/schema sub-agent output**
+  (sub-agents currently return free text the main agent must parse).
+- **Lower priority**: scheduling/cron, deterministic multi-agent orchestration, MCP HTTP
+  transport (stdio only today), `@file` path autocomplete, session auto-save / resume-last.
+
+Residual caveats on work already shipped:
+
+- **Read-before-edit grounding** guards the file tools but not shell edits (`sed`, `>`), and
+  `seen_files` isn't persisted across `/resume` (the model must re-read — cheap, and arguably
+  good re-grounding).
+- **Verification** is strongly scaffolded (prompt principle + `verify` skill + opt-in
+  PostToolUse hook) but not hard-enforced by default; a default-on enforcing hook has real
+  tradeoffs (slow/noisy mid-change).
+- **Image reading** needs a configured vision model (`mmproj` or `vision_tier`); otherwise
+  `read_file` reports the image can't be viewed rather than loading it.
 - **Streaming + leaked tool calls** show raw markup briefly before recovery (cosmetic).
-- **Multi-RAM auto-detection** is done: `hardware.py` detects RAM, `recommend_models()`
-  tiers it (32/48/64/128 GB), and `auto_ctx()` sizes each model's context to fit. `loca --init`
-  / `/init` (`setup.py`) downloads the tier's models and writes an editable config. The
-  KV-per-token cost in `auto_ctx` is a conservative heuristic (not read from GGUF metadata) —
+- **`auto_ctx`** KV-per-token cost is a conservative heuristic (not read from GGUF metadata) —
   fine in practice; revisit if a model's KV is unusually large.
-- **MCP** is stdio only (no HTTP transport).
-- **Tests**: a `tests/` suite covers the critical logic (permissions, recovery parser,
-  discovery/config, reasoning, memory, sessions, and the agent loop with a mock client). Run
-  with `pytest`. Add tests alongside new behavior, especially anything touching permissions or
-  tool-call parsing.
+
+**Tests**: the `tests/` suite (96 tests) covers permissions, the recovery parser,
+discovery/config, reasoning, memory, sessions, retries, multimodal read, grounding, markdown
+rendering, built-in skills/agents, and the agent loop with a mock client. Run with `pytest`.
+Add tests alongside new behavior, especially anything touching permissions or tool-call parsing.
 
 ---
 
@@ -115,7 +159,12 @@ in [TECH_SPECS.md](TECH_SPECS.md#apple-silicon-memory-math).
 - **Add a curated `--pull` model** — add an entry to `CURATED` in `download.py` (HF repo +
   filename(s) + RAM tier + blurb).
 - **Add a skill / command / named agent** — drop a markdown file in the global (`~/.loca/…`)
-  or project (`./skills`, `./.loca/commands`, `./.loca/agents`) layer; no code needed.
+  or project (`./skills`, `./.loca/commands`, `./.loca/agents`) layer; no code needed. To
+  ship one *with Loca* (available in every workspace), add it under `localagent/builtins/`
+  (`skills/<name>/SKILL.md` or `agents/<name>.md`) — that's the lowest-priority layer, so
+  global/project files of the same name still override it. A skill can bundle a helper script
+  next to its `SKILL.md` (see `builtins/skills/changelog/`); `load_skill` reports the skill's
+  directory so the model can run it.
 
 ---
 

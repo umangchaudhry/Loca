@@ -11,6 +11,8 @@ configured tiers (e.g. "small"/"large") to lazily-created clients.
 
 from __future__ import annotations
 
+import random
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -18,6 +20,40 @@ from typing import Any, Callable
 from openai import OpenAI
 
 from .config import Config, ModelSpec
+
+# HTTP statuses worth retrying: request timeout, conflict, rate limit, and 5xx.
+_TRANSIENT_STATUS = {408, 409, 429, 500, 502, 503, 504}
+
+
+def _is_transient(exc: Exception) -> bool:
+    """True for errors worth retrying — network blips, timeouts, rate limits, 5xx.
+
+    A plain bad request (4xx other than 408/409/429) is NOT transient: retrying it
+    would just fail again, so we surface it immediately.
+    """
+    try:  # prefer the SDK's typed errors when present
+        from openai import (
+            APIConnectionError,
+            APIStatusError,
+            APITimeoutError,
+            InternalServerError,
+            RateLimitError,
+        )
+
+        if isinstance(exc, (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError)):
+            return True
+        if isinstance(exc, APIStatusError):
+            return getattr(exc, "status_code", 0) in _TRANSIENT_STATUS
+    except Exception:
+        pass
+    # Fallbacks that don't depend on the SDK's class layout.
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and status in _TRANSIENT_STATUS:
+        return True
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "connection" in name
 
 
 def reasoning_content_of(obj: Any) -> str | None:
@@ -41,6 +77,8 @@ class LLMClient:
         temperature: float,
         max_tokens: int,
         sampling: dict[str, Any] | None = None,
+        max_retries: int = 2,
+        retry_base_delay: float = 0.5,
     ):
         self.base_url = base_url
         self.client = OpenAI(base_url=base_url, api_key=api_key or "not-needed")
@@ -49,6 +87,10 @@ class LLMClient:
         self.max_tokens = max_tokens
         # Extra sampling: top_p (standard) + top_k/min_p/repeat_penalty (extra_body).
         self.sampling = {k: v for k, v in (sampling or {}).items() if v is not None}
+        # Transient-error resilience: a single network/server blip shouldn't end a
+        # turn. Retry transient failures with exponential backoff before giving up.
+        self.max_retries = max(0, int(max_retries))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
 
     def list_models(self) -> list[str]:
         try:
@@ -71,6 +113,23 @@ class LLMClient:
             )
         self._model = models[0]
         return self._model
+
+    # -- transient-error resilience -------------------------------------
+    def _sleep_before_retry(self, attempt: int) -> None:
+        """Exponential backoff with light jitter. ``attempt`` is the 0-based index
+        of the try that just failed (so the first wait uses ``retry_base_delay``)."""
+        delay = min(self.retry_base_delay * (2 ** attempt), 8.0)
+        time.sleep(delay + random.uniform(0.0, self.retry_base_delay))
+
+    def _create(self, **kwargs: Any) -> Any:
+        """A (non-streaming) chat-completions call, retried on transient errors."""
+        for attempt in range(self.max_retries + 1):
+            try:
+                return self.client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                if attempt >= self.max_retries or not _is_transient(exc):
+                    raise
+                self._sleep_before_retry(attempt)
 
     def chat(
         self,
@@ -104,26 +163,52 @@ class LLMClient:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
         if not stream:
-            resp = self.client.chat.completions.create(**kwargs)
+            resp = self._create(**kwargs)
             return resp.choices[0].message
         return self._chat_streaming(kwargs, on_text)
 
     def _chat_streaming(self, kwargs: dict[str, Any], on_text: Callable[[str, bool], None] | None) -> Any:
+        """Stream a response, retrying transient failures that happen *before* any
+        text is shown. Once tokens have been emitted to ``on_text``, a later failure
+        is re-raised rather than retried, so the user never sees duplicated output."""
+        for attempt in range(self.max_retries + 1):
+            emitted = {"v": False}
+            try:
+                return self._stream_once(kwargs, on_text, emitted)
+            except Exception as exc:
+                if emitted["v"] or attempt >= self.max_retries or not _is_transient(exc):
+                    raise
+                self._sleep_before_retry(attempt)
+
+    def _stream_once(
+        self,
+        kwargs: dict[str, Any],
+        on_text: Callable[[str, bool], None] | None,
+        emitted: dict[str, bool],
+    ) -> Any:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         calls: dict[int, dict[str, str]] = {}
+
+        def emit(text: str, is_reasoning: bool) -> None:
+            # Only flips ``emitted`` when something is actually shown — so a failure
+            # while nobody is watching (on_text=None) can still be safely retried.
+            if on_text:
+                emitted["v"] = True
+                on_text(text, is_reasoning)
+
         try:
             stream = self.client.chat.completions.create(stream=True, **kwargs)
         except Exception:
             # Some servers reject streaming + tools; fall back to a normal call.
+            # One-shot here — the outer loop owns transient retries.
             resp = self.client.chat.completions.create(**kwargs)
             msg = resp.choices[0].message
-            if on_text:
-                rc = reasoning_content_of(msg)
-                if rc:
-                    on_text(rc, True)
-                if msg.content:
-                    on_text(msg.content, False)
+            rc = reasoning_content_of(msg)
+            if rc:
+                emit(rc, True)
+            if msg.content:
+                emit(msg.content, False)
             return msg
 
         for chunk in stream:
@@ -133,13 +218,11 @@ class LLMClient:
             rtext = reasoning_content_of(delta)  # the model's thinking
             if rtext:
                 reasoning_parts.append(rtext)
-                if on_text:
-                    on_text(rtext, True)
+                emit(rtext, True)
             text = getattr(delta, "content", None)
             if text:
                 content_parts.append(text)
-                if on_text:
-                    on_text(text, False)
+                emit(text, False)
             for tc in getattr(delta, "tool_calls", None) or []:
                 slot = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
                 if tc.id:
@@ -218,6 +301,8 @@ class ModelRegistry:
                 temperature=temperature,
                 max_tokens=s.max_tokens or c.max_tokens,
                 sampling=sampling,
+                max_retries=c.max_retries,
+                retry_base_delay=c.retry_base_delay,
             )
         return self._clients[tier]
 
