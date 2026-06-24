@@ -15,8 +15,10 @@ PLAN MODE IS ACTIVE — you are READ-ONLY.
 shell commands (only read-only inspection runs).
 - Investigate the task with read-only tools (and sub-agents if helpful), then \
 produce a concise, step-by-step implementation plan.
-- When the plan is ready, call the present_plan tool with it and STOP. The user \
-will approve before any changes are made. Do not try to implement anything yet.
+- When the plan is ready, call the present_plan tool ONCE with it and STOP. The \
+user approves before any changes are made. Do not try to implement anything yet.
+- Only the user can leave plan mode (by approving your plan). Do NOT call set_model \
+or any other tool to change modes, and do not re-present the plan repeatedly.
 """
 
 BASE_PROMPT = """\
@@ -35,8 +37,9 @@ managers, searching with grep/rg/find, running scripts).
 first to copy the exact text.
 - A separate permission layer may ask the user to approve shell commands or \
 file writes. If an action is denied, adapt — do not retry the same thing.
-- When the task is complete, stop calling tools and give a short, plain summary \
-of what you did. Don't narrate every step while working.
+- Be terse. Do NOT announce what you're about to do before a tool call, and do \
+NOT re-explain what you just did after one — the tool activity is already shown. \
+When the whole task is done, give a 1-2 sentence summary (longer only if asked).
 
 Skills: you can pull in extra, task-specific instructions on demand. When a task \
 matches one of the skills listed below, call load_skill with its name and follow \
