@@ -120,6 +120,53 @@ def _present_plan(args: dict[str, Any], ctx: ToolContext) -> str:
     )
 
 
+def _ask_user(args: dict[str, Any], ctx: ToolContext) -> str:
+    core = ctx.core
+    question = (args.get("question") or "").strip()
+    if not question:
+        return "Error: 'question' is required."
+    # Only the interactive main agent may ask; sub-agents run autonomously.
+    if core is not None and core.current_depth() > 0:
+        return (
+            "Error: sub-agents cannot ask the user questions. Make a reasonable "
+            "assumption and finish the task autonomously."
+        )
+    if not sys.stdin.isatty():
+        return (
+            "Cannot ask the user: this is a non-interactive session. Proceed with the "
+            "most reasonable assumption and note it in your final answer."
+        )
+
+    raw_opts = args.get("options")
+    options = (
+        [str(o).strip() for o in raw_opts if str(o).strip()]
+        if isinstance(raw_opts, list)
+        else []
+    )
+
+    ctx.console.print(Panel(question, title="Question for you", border_style="cyan"))
+    from .. import repl  # arrow-key menu; suspend the Esc listener while prompting
+
+    answer = ""
+    if options:
+        menu = options + ["✎ Other (type a custom answer)"]
+        with repl.suspend_interrupt():
+            choice = repl.select(ctx.console, "Choose an answer:", menu)
+        if choice is None:
+            return "The user dismissed the question without answering. Proceed with your best judgment."
+        if choice < len(options):
+            answer = options[choice]
+            ctx.console.print(f"[cyan]→ {answer}[/cyan]")
+            return f"The user chose: {answer}"
+        # "Other" selected — fall through to free-text entry.
+
+    with repl.suspend_interrupt():
+        answer = Prompt.ask("  Your answer").strip()
+    if not answer:
+        return "The user gave no answer. Proceed with your best judgment."
+    return f"The user answered: {answer}"
+
+
 def _update_todos(args: dict[str, Any], ctx: ToolContext) -> str:
     core = ctx.core
     if core is None:
@@ -227,6 +274,31 @@ TOOLS = [
             "required": ["plan"],
         },
         run=_present_plan,
+    ),
+    Tool(
+        name="ask_user",
+        description=(
+            "Ask the user a clarifying question when you are genuinely blocked on a "
+            "decision only they can make (ambiguous requirements, a missing choice, "
+            "conflicting instructions). Prefer making a reasonable assumption and "
+            "proceeding; use this only when guessing wrong would waste real work. "
+            "Optionally pass a short list of options to choose from (the user can "
+            "still type their own). Returns the user's answer. Not available to "
+            "sub-agents or non-interactive sessions."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "The question to ask the user."},
+                "options": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional answer choices; the user can still type a custom answer.",
+                },
+            },
+            "required": ["question"],
+        },
+        run=_ask_user,
     ),
     Tool(
         name="update_todos",
