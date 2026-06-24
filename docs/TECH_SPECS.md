@@ -253,6 +253,12 @@ approve.
 - **Effort** (`low|medium|high|max`): scales the per-turn tool-call budget and biases tier
   choice (low → cheap/fast, high/max → powerful/thorough), and injects guidance into the
   system prompt. At `medium` it defers tier choice to the router.
+- **Tuning for long tasks**: `max_steps` / `subagent_max_steps` cap tool calls per turn and
+  `max_tokens` caps each completion (a reasoning model's thinking counts against it). They're
+  low by design — local inference is slow and smaller models can loop — but for long runs at
+  `high`/`max` effort, raise `max_tokens` to ≥ 8192 so a thinking model has room to reason
+  *and* act (otherwise it can be cut off mid-thought), and raise `max_steps`, or fan work to
+  sub-agents (each gets its own budget and clean context).
 
 A turn containing an image is routed to `vision_tier` if one is configured.
 
