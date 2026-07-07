@@ -104,6 +104,32 @@ def recover_tool_calls(content: str) -> list[SimpleNamespace]:
     return calls
 
 
+def merge_tool_calls(native: list[Any], recovered: list[Any]) -> list[Any]:
+    """Combine natively-parsed calls with calls recovered from text.
+
+    The server sometimes parses part of a multi-call response and leaks the rest
+    into the message content; recovery then sees only the leaked ones, but a
+    drifting model may also repeat a call in both channels — so recovered
+    duplicates of a native call (same tool, same arguments) are dropped.
+    """
+
+    def _key(tc: Any) -> tuple[str, str]:
+        raw = tc.function.arguments or "{}"
+        try:
+            canon = json.dumps(json.loads(raw), sort_keys=True)
+        except json.JSONDecodeError:
+            canon = raw
+        return tc.function.name, canon
+
+    merged = list(native)
+    seen = {_key(tc) for tc in merged}
+    for tc in recovered:
+        if _key(tc) not in seen:
+            seen.add(_key(tc))
+            merged.append(tc)
+    return merged
+
+
 def strip_tool_call_text(content: str) -> str:
     """Remove leaked tool-call markup from text meant for display/storage."""
     return _STRIP_RE.sub("", content or "").strip()

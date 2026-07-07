@@ -30,7 +30,7 @@ from .prompts import build_named_subagent_prompt, build_subagent_prompt, build_s
 from .reasoning import ReasoningFilter, strip_reasoning
 from .routing import Router
 from .localmodels import reasoning_request
-from .toolcalls import recover_tool_calls, strip_tool_call_text
+from .toolcalls import merge_tool_calls, recover_tool_calls, strip_tool_call_text
 from .servers import LlamaServerManager
 from .skills import SkillManager
 from .tools import ToolContext, build_registry
@@ -245,19 +245,39 @@ class AgentRunner:
                     console.print()  # newline after the streamed text
 
             # Keep reasoning out of the stored conversation (saves context).
-            clean_content, _ = strip_reasoning(message.content)
-            tool_calls = getattr(message, "tool_calls", None) or []
+            clean_content, think_text = strip_reasoning(message.content)
+            tool_calls = list(getattr(message, "tool_calls", None) or [])
             # Recover tool calls a local model emitted as text instead of as a
             # structured call (e.g. Qwen3-Coder occasionally drops the <tool_call>
-            # wrapper, so the server can't parse it). Keeps the loop from stalling.
-            if not tool_calls and clean_content:
+            # wrapper, so the server can't parse it). The server may also parse
+            # some calls of a multi-call response and leak the rest into the text,
+            # so this runs even when native calls exist (duplicates are dropped).
+            if clean_content:
                 recovered = recover_tool_calls(clean_content)
                 if recovered:
-                    tool_calls = recovered
+                    merged = merge_tool_calls(tool_calls, recovered)
+                    added = len(merged) - len(tool_calls)
+                    tool_calls = merged
                     clean_content = strip_tool_call_text(clean_content)
+                    if added:
+                        self._emit(
+                            f"[dim]{self._prefix}(recovered {added} tool call(s) "
+                            "from text output)[/dim]"
+                        )
+            if not tool_calls:
+                # A drifting reasoning model sometimes emits the tool-call markup
+                # before closing its thinking block, so the server files it under
+                # reasoning — without this scan the calls are lost and the turn
+                # ends silently mid-task.
+                thinking = "\n".join(
+                    t for t in (getattr(message, "reasoning_content", None), think_text) if t
+                )
+                recovered = recover_tool_calls(thinking) if thinking else []
+                if recovered:
+                    tool_calls = recovered
                     self._emit(
                         f"[dim]{self._prefix}(recovered {len(recovered)} tool call(s) "
-                        "from text output)[/dim]"
+                        "the model emitted inside its thinking)[/dim]"
                     )
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": clean_content}
             if tool_calls:
