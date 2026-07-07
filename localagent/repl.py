@@ -63,13 +63,36 @@ def build_session(agent, console):
     """A configured PromptSession, or None if prompt_toolkit isn't available."""
     try:
         from prompt_toolkit import PromptSession
+        from prompt_toolkit.application.current import get_app
         from prompt_toolkit.completion import Completer, Completion
         from prompt_toolkit.formatted_text import HTML
         from prompt_toolkit.history import InMemoryHistory
         from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout.dimension import Dimension
         from prompt_toolkit.styles import Style
     except Exception:
         return None
+
+    class InputSession(PromptSession):
+        def _get_default_buffer_control_height(self) -> Dimension:
+            # Override of a prompt_toolkit internal. The inline renderer always
+            # extends the app to the bottom of the screen (renderer.py uses
+            # max(min_available_height, ...)), and the stock implementation
+            # returns an uncapped Dimension — so the input window absorbs every
+            # spare row as a huge blank block between the input line and the
+            # toolbar. Cap it at the wrapped content height so the toolbar hugs
+            # the input; while the completion menu is open, reserve room for it
+            # instead (the menu floats below the cursor inside this window).
+            buff = self.default_buffer
+            if buff.complete_state is not None and not get_app().is_done:
+                return Dimension(min=self.reserve_space_for_menu)
+            try:
+                cols = max(20, get_app().output.get_size().columns - 2)
+            except Exception:
+                cols = 78
+            lines = (buff.text or " ").splitlines() or [" "]
+            rows = sum(len(line) // cols + 1 for line in lines)
+            return Dimension(min=1, max=max(1, rows))
 
     class SlashCompleter(Completer):
         def get_completions(self, document, complete_event):
@@ -136,7 +159,7 @@ def build_session(agent, console):
         "scrollbar.background": "bg:default",
         "scrollbar.button": "bg:ansibrightblack",
     })
-    return PromptSession(
+    return InputSession(
         history=InMemoryHistory(),
         completer=SlashCompleter(),
         complete_while_typing=True,
@@ -151,25 +174,19 @@ PLACEHOLDER = "Describe a task or ask a question · / for commands · @file to a
 
 
 def prompt_area(session, console) -> str:
-    """Prompt for input between two horizontal rules, pinned to the bottom of
-    the terminal window so where to type is always obvious.
+    """Prompt for input between two horizontal rules, so where to type is obvious.
 
     While typing: a printed rule above the input line, then the mode toolbar
-    beneath rendering the rule below plus a mode/hints info line. An empty input
-    shows dim placeholder text as a guide. No side walls or corners — nothing to
-    misalign on wrap or resize. The toolbar vanishes when the prompt returns, so
-    a closing rule is printed (also on Ctrl-C) to keep the separation in the
-    transcript.
+    beneath rendering the rule below plus a mode/hints info line — a one-line
+    input area. An empty input shows dim placeholder text as a guide. No side
+    walls or corners — nothing to misalign on wrap or resize. The input flows
+    with the conversation (no forced pinning: an escape-pinned prompt overflowed
+    the window on big terminals) and sits at the bottom naturally once output
+    fills the screen. The toolbar vanishes when the prompt returns, so a closing
+    rule is printed (also on Ctrl-C) to keep the separation in the transcript.
     """
     rule = "─" * console.width
-    if console.is_terminal:
-        # Pin the input area to the bottom row: cursor-down (CUD) clamps at the
-        # last row without scrolling, so a huge move lands there; the toolbar
-        # lines below then scroll the screen just enough to make room.
-        console.file.write("\x1b[9999B")
-        console.file.flush()
-    else:
-        console.print()
+    console.print()
     console.print(rule, style="dim", markup=False, highlight=False)
     try:
         return session.prompt(

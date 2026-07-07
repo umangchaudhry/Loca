@@ -69,6 +69,22 @@ def test_prompt_area_draws_rules_and_returns_text():
     assert fake.kwargs.get("placeholder") == [("class:placeholder", repl.PLACEHOLDER)]
 
 
+def test_input_window_height_is_capped_at_content(make_agent):
+    # prompt_toolkit's inline renderer extends the app to the screen bottom;
+    # without a max height the input window absorbs every spare row as a huge
+    # blank block between the input line and the toolbar (regression: the
+    # "typing area is huge" bug). Idle => capped at one line.
+    from prompt_toolkit.document import Document
+
+    agent = make_agent()
+    session = repl.build_session(agent, agent.console)
+    assert session._get_default_buffer_control_height().max == 1
+    # reset() swaps the document without firing completion handlers (which
+    # would need a running event loop).
+    session.default_buffer.reset(document=Document("line one\nline two"))
+    assert session._get_default_buffer_control_height().max == 2
+
+
 def test_toolbar_renders_rule_then_info_line(make_agent):
     from prompt_toolkit.formatted_text import to_formatted_text
 
