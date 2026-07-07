@@ -43,28 +43,36 @@ VALID_EFFORT = ("low", "medium", "high", "max")
 #   tier      - which model tier to prefer: "cheap", "power", or "route"
 #               ("route" defers to the task-based router / default tier)
 #   step_scale- multiplier on the tool-call step budget per turn
+#   token_scale - multiplier on max_tokens per response. Thinking counts against
+#               max_tokens, and effort scales the thinking budget (localmodels.py:
+#               8192 tokens at high, uncapped at max) — so the response ceiling
+#               must rise with it or the model gets cut off before it can act.
 #   instruction - guidance injected into the system prompt
 EFFORT_PROFILES = {
     "low": {
         "tier": "cheap",
         "step_scale": 0.5,
+        "token_scale": 0.5,
         "instruction": "Work fast and minimal: prefer the cheapest viable approach, "
         "the fewest tool calls, and short answers. Don't over-investigate or spawn sub-agents unless truly needed.",
     },
     "medium": {
         "tier": "route",
         "step_scale": 1.0,
+        "token_scale": 1.0,
         "instruction": "Balance speed and thoroughness. Verify the important parts.",
     },
     "high": {
         "tier": "power",
         "step_scale": 1.5,
+        "token_scale": 1.5,
         "instruction": "Be thorough: investigate before acting, verify your work by "
         "running it or its tests, and consider edge cases. Use sub-agents for independent subtasks.",
     },
     "max": {
         "tier": "power",
         "step_scale": 2.0,
+        "token_scale": 2.0,
         "instruction": "Maximize rigor: investigate deeply, verify thoroughly, check "
         "edge cases, and use sub-agents to parallelize work and cross-check conclusions before finishing.",
     },
@@ -108,7 +116,11 @@ class Config:
     api_key: str = "lm-studio"  # LM Studio ignores this, but the SDK requires a value
     model: str = ""  # empty => auto-detect the first model the server reports
     temperature: float = 0.2
-    max_tokens: int = 4096
+    # Per-response generation cap (llama.cpp n_predict), INCLUDING a reasoning
+    # model's thinking. It's a limit, not a reservation — unused headroom costs
+    # nothing. Scaled per request by the effort level's token_scale (½× at low,
+    # 2× at max), so higher effort gets room to think *and* act.
+    max_tokens: int = 8192
     # Resilience: retry transient model/network errors (timeouts, 5xx, rate limits,
     # dropped connections) with exponential backoff before failing the turn.
     max_retries: int = 2  # 0 disables retries
@@ -355,7 +367,7 @@ base_url = "http://localhost:1234/v1"
 api_key = "lm-studio"          # LM Studio ignores this; the SDK just needs a value
 model = ""                      # used when no tiers are defined; "" = auto-detect
 temperature = 0.2
-max_tokens = 4096
+max_tokens = 8192                # per-response cap incl. thinking; effort scales it (½× low … 2× max)
 max_retries = 2                 # retry transient model/network errors (0 disables)
 retry_base_delay = 0.5          # base backoff seconds; doubles each retry, capped + jittered
 context_messages = 40

@@ -92,11 +92,22 @@ def build_session(agent, console):
                                      display_meta=meta)
 
     def toolbar():
+        # Rendered directly under the input line, so it doubles as the input
+        # box's bottom border while typing (prompt_in_box draws the rest).
         mode = current_mode_label(agent)
         style = _MODE_STYLE.get(mode, "ansiwhite")
+        hints = "shift+tab cycle · esc interrupt · ctrl-c exit · / commands"
+        plain = f"╰─ mode: {mode} ─ {hints} "
+        try:
+            from prompt_toolkit.application.current import get_app
+
+            width = get_app().output.get_size().columns
+        except Exception:
+            width = 80
+        pad = "─" * max(0, width - len(plain) - 1)
         return HTML(
-            f"  mode: <b><{style}>{mode}</{style}></b>   "
-            "<ansibrightblack>shift+tab cycle · esc interrupt · ctrl-c exit · / for commands</ansibrightblack>"
+            f"<ansibrightblack>╰─</ansibrightblack> mode: <b><{style}>{mode}</{style}></b> "
+            f"<ansibrightblack>─ {hints} {pad}╯</ansibrightblack>"
         )
 
     kb = KeyBindings()
@@ -114,6 +125,7 @@ def build_session(agent, console):
     # transparent backgrounds everywhere, dim meta text, and a reverse-video
     # highlight only on the currently-selected completion row.
     style = Style.from_dict({
+        "prompt-border": "ansibrightblack",
         "bottom-toolbar": "noreverse bg:default",
         "bottom-toolbar.text": "noreverse bg:default",
         "completion-menu": "bg:default",
@@ -132,6 +144,28 @@ def build_session(agent, console):
         bottom_toolbar=toolbar,
         style=style,
     )
+
+
+def prompt_in_box(session, console) -> str:
+    """Prompt for input inside a visible box, so where to type is obvious.
+
+    Layout while typing: a printed top border, the input line walled with │ (the
+    right wall via rprompt), and the mode toolbar directly beneath doubling as the
+    bottom border. The toolbar vanishes when the prompt returns, so the box is
+    closed with a printed bottom border and the transcript keeps a complete box
+    around what was typed.
+    """
+    bar = "─" * max(2, console.width - 2)
+    console.print()
+    console.print(f"╭{bar}╮", style="dim", markup=False, highlight=False)
+    try:
+        return session.prompt(
+            [("class:prompt-border", "│ "), ("bold", "› ")],
+            prompt_continuation=[("class:prompt-border", "│   ")],
+            rprompt=[("class:prompt-border", "│")],
+        )
+    finally:
+        console.print(f"╰{bar}╯", style="dim", markup=False, highlight=False)
 
 
 # --- run a turn with Esc-to-interrupt / Ctrl-C-to-exit ---------------------

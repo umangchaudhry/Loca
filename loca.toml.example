@@ -13,7 +13,7 @@ base_url = "http://localhost:1234/v1"
 api_key = "lm-studio"          # LM Studio ignores this; the SDK just needs a value
 model = ""                      # used when no tiers/gguf are configured; "" = auto-detect
 temperature = 0.2
-max_tokens = 4096
+max_tokens = 8192               # per-response cap incl. thinking; effort scales it (½× low … 2× max)
 context_messages = 40           # hard cap on recent messages kept in context
 max_context_chars = 48000       # over this, older turns are summarized (not dropped)
 compact_keep_recent = 6         # recent messages kept verbatim when compacting

@@ -35,6 +35,13 @@ from .servers import LlamaServerManager
 from .skills import SkillManager
 from .tools import ToolContext, build_registry
 
+# Bounded in-turn self-recovery: how many times a turn may (a) ask the model to
+# continue a response that hit the max_tokens limit (finish_reason "length"),
+# and (b) feed a failed server call back to the model so it can retry differently
+# (e.g. llama.cpp's 500 when a huge tool call gets truncated mid-JSON).
+MAX_CONTINUATIONS = 3
+MAX_API_RECOVERIES = 2
+
 
 class AgentRunner:
     """One conversation against a chosen model tier."""
@@ -126,8 +133,16 @@ class AgentRunner:
         name_hint = Path(spec.gguf).name if spec.gguf else (spec.model or self.core.config.model or "")
         reasoning = reasoning_request(name_hint, self.core.config.effort)
 
+        parts: list[str] = []  # answer segments split by max_tokens truncation
+        continuations = 0
+        api_recoveries = 0
+
         for _ in range(max_steps):
             client = self.core.models.client(self.tier)
+            # Scale the response cap with effort — thinking counts against it, and
+            # effort raises the thinking budget, so the ceiling must rise too.
+            token_scale = EFFORT_PROFILES[self.core.config.effort]["token_scale"]
+            max_tokens = max(1, int(round(client.max_tokens * token_scale)))
             # "Thinking…" spinner for the main agent, cleared on the first streamed
             # token (or when the call returns tool calls) — makes "thinking" visible
             # and distinct from "doing" (the → tool activity lines).
@@ -160,16 +175,60 @@ class AgentRunner:
                             console.print(text, end="", markup=False, highlight=False)
 
             window = self._window()
+            # Clamp the cap to what actually fits in the model's context window:
+            # ctx minus the prompt (~4 chars/token) minus a margin for the system
+            # prompt and tool schemas. A response that runs into the end of the
+            # window can't be continued or compacted — truncating at the cap and
+            # continuing is recoverable; exhausting the context is not.
+            ctx = self.core.models.spec(self.tier).ctx
+            if ctx:
+                room = ctx - _window_chars(window) // 4 - 2048
+                max_tokens = max(1024, min(max_tokens, room))
             try:
-                message = client.chat(
-                    window,
-                    tools=self.core.registry.schemas(self.allowed_tools),
-                    stream=streaming,
-                    on_text=on_text,
-                    reasoning=reasoning,
+                try:
+                    message = client.chat(
+                        window,
+                        tools=self.core.registry.schemas(self.allowed_tools),
+                        stream=streaming,
+                        on_text=on_text,
+                        reasoning=reasoning,
+                        max_tokens=max_tokens,
+                    )
+                finally:
+                    _stop_spinner()  # also stops on tool-only responses and on interrupt
+            except Exception as exc:
+                # The server answered with an error (status code present) — usually
+                # llama.cpp failing to parse a tool call whose JSON got truncated by
+                # max_tokens. Retrying the same request verbatim won't help (the LLM
+                # client already did); feed the error back so the model can adapt.
+                # Errors with no status (server unreachable, interrupt) still raise.
+                if api_recoveries >= MAX_API_RECOVERIES or not isinstance(
+                    getattr(exc, "status_code", None), int
+                ):
+                    raise
+                api_recoveries += 1
+                err = str(exc)
+                if len(err) > 600:
+                    err = err[:600] + " …(error truncated)"
+                self._emit(
+                    f"[yellow]{self._prefix}⎿ Model call failed — feeding the error back "
+                    f"so the model can retry ({api_recoveries}/{MAX_API_RECOVERIES}).[/yellow]"
                 )
-            finally:
-                _stop_spinner()  # also stops on tool-only responses and on interrupt
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[Loca] Your previous response was rejected by the model server:\n"
+                            f"{err}\n"
+                            "This usually means the response was too long and got cut off "
+                            "mid-way (for example, one tool call writing a very large file). "
+                            "Retry now with a smaller response. If you were writing a long "
+                            "file, write it in parts: call write_file with the first portion, "
+                            "then call write_file with append=true for each remaining portion."
+                        ),
+                    }
+                )
+                continue
             self.core.record_usage(window, message.content)
             # Non-streaming: show the model's thinking (reasoning_content) dimmed.
             if not streaming and not self._is_sub and show_reasoning:
@@ -211,6 +270,41 @@ class AgentRunner:
                     for tc in tool_calls
                 ]
             self.messages.append(assistant_msg)
+
+            # A text response that stopped at the max_tokens limit isn't finished —
+            # ask the model to pick up where it left off (bounded), and render the
+            # stitched answer once at the end instead of a broken fragment now.
+            truncated = getattr(message, "finish_reason", None) == "length" and not tool_calls
+            if truncated and continuations < MAX_CONTINUATIONS:
+                continuations += 1
+                # strip_reasoning trimmed outer whitespace; restore what the raw
+                # content ended with so the parts join at the true cut point.
+                raw = message.content or ""
+                parts.append((clean_content or "") + raw[len(raw.rstrip()):])
+                self._emit(
+                    f"[dim]{self._prefix}(response hit the max_tokens limit — "
+                    f"continuing, {continuations}/{MAX_CONTINUATIONS})[/dim]"
+                )
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[Loca] Your reply was cut off by the output-token limit. "
+                            "Continue from the exact point it stopped — do not repeat "
+                            "earlier text, do not restart, no preamble."
+                        ),
+                    }
+                )
+                continue
+            if parts:
+                clean_content = "".join(parts) + (clean_content or "")
+                parts = []
+            if truncated:
+                self._emit(
+                    f"[yellow]{self._prefix}⎿ Response still hit the token limit after "
+                    f"{MAX_CONTINUATIONS} continuations and may be incomplete — raise "
+                    "max_tokens in loca.toml for longer answers.[/yellow]"
+                )
 
             if clean_content:
                 if self._is_sub:
@@ -369,13 +463,8 @@ class Agent:
 
     # -- usage / context meter ------------------------------------------
     def record_usage(self, window: list[dict[str, Any]], completion: str | None) -> None:
-        prompt_chars = 0
-        for m in window:
-            prompt_chars += len(_content_text(m.get("content")))
-            for tc in m.get("tool_calls") or []:
-                prompt_chars += len(tc.get("function", {}).get("arguments", "") or "")
         self.usage["requests"] += 1
-        self.usage["prompt_chars"] += prompt_chars
+        self.usage["prompt_chars"] += _window_chars(window)
         self.usage["completion_chars"] += len(completion or "")
 
     def context_report(self) -> str:
@@ -460,12 +549,7 @@ class Agent:
 
     # -- context compaction ---------------------------------------------
     def context_chars(self) -> int:
-        total = 0
-        for m in self.main.messages:
-            total += len(_content_text(m.get("content")))
-            for tc in m.get("tool_calls") or []:
-                total += len(tc.get("function", {}).get("arguments", "") or "")
-        return total
+        return _window_chars(self.main.messages)
 
     def maybe_compact(self) -> None:
         if self.context_chars() > self.config.max_context_chars:
@@ -713,6 +797,16 @@ def _content_text(content: Any) -> str:
             p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
         )
     return content or ""
+
+
+def _window_chars(messages: list[dict[str, Any]]) -> int:
+    """Total prompt characters in a message window (content + tool-call args)."""
+    total = 0
+    for m in messages:
+        total += len(_content_text(m.get("content")))
+        for tc in m.get("tool_calls") or []:
+            total += len(tc.get("function", {}).get("arguments", "") or "")
+    return total
 
 
 def _has_image(content: Any) -> bool:

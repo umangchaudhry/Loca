@@ -10,10 +10,13 @@ def _msg(content=None, tool_calls=None):
 
 
 class FakeClient:
+    max_tokens = 8192  # mirrors LLMClient's attribute (base for effort scaling)
+
     def __init__(self, content):
         self.content = content
 
-    def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None):
+    def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
+             max_tokens=None):
         return _msg(content=self.content)
 
 

@@ -237,8 +237,10 @@ approve.
 - **Read-before-edit grounding**: `write_file` (overwrite) and `edit_file` refuse to touch a
   file the model hasn't read this session — it can't blindly change something it only
   imagined. `ToolContext.seen_files` tracks reads (and `@mention`ed files count as read);
-  toggle with `require_read_before_edit`. New-file creation is exempt. (Caveat: a shell `sed`
-  / `>` bypasses this, and the set isn't persisted across `/resume`.)
+  toggle with `require_read_before_edit`. New-file creation is exempt, and so is
+  `write_file(append=true)` — appending can't clobber unseen content, and it's how large
+  files are written in parts. (Caveat: a shell `sed` / `>` bypasses this, and the set isn't
+  persisted across `/resume`.)
 - **Markdown rendering**: the main agent's answers render through `rich.markdown`
   (syntax-highlighted code, lists, headings) by default (`render_markdown`); reasoning still
   streams live and dimmed, and the answer is rendered once when complete.
@@ -250,15 +252,26 @@ approve.
 - **Routing** (`routing.py`): `manual` always uses the default tier; `auto` classifies each
   task — a cheap heuristic catches obvious trivial/complex cases, and anything ambiguous gets
   a one-line classification from the cheap "router" model, which picks a tier.
-- **Effort** (`low|medium|high|max`): scales the per-turn tool-call budget and biases tier
-  choice (low → cheap/fast, high/max → powerful/thorough), and injects guidance into the
-  system prompt. At `medium` it defers tier choice to the router.
+- **Effort** (`low|medium|high|max`): scales the per-turn tool-call budget (`step_scale`)
+  AND the per-response token cap (`token_scale`: ½× low … 2× max), biases tier choice
+  (low → cheap/fast, high/max → powerful/thorough), and injects guidance into the system
+  prompt. At `medium` it defers tier choice to the router. The token cap must scale because
+  a reasoning model's thinking counts against `max_tokens` while effort raises the thinking
+  budget (8192 tokens at `high`, uncapped at `max` — `localmodels.py`); a fixed cap would
+  let the model think past its own output ceiling.
 - **Tuning for long tasks**: `max_steps` / `subagent_max_steps` cap tool calls per turn and
-  `max_tokens` caps each completion (a reasoning model's thinking counts against it). They're
-  low by design — local inference is slow and smaller models can loop — but for long runs at
-  `high`/`max` effort, raise `max_tokens` to ≥ 8192 so a thinking model has room to reason
-  *and* act (otherwise it can be cut off mid-thought), and raise `max_steps`, or fan work to
-  sub-agents (each gets its own budget and clean context).
+  `max_tokens` (default 8192, effort-scaled per request in `AgentRunner._run`, and clamped
+  to the tier's context window minus the prompt — never asking for more output than fits)
+  caps each completion. The caps bound latency and runaway loops — a limit, not a reservation — and
+  for very long runs you can raise them, or fan work to sub-agents (each gets its own
+  budget and clean context).
+- **Truncation recovery** (`agent.py`): the client surfaces `finish_reason`; a text answer
+  that ends with `"length"` is auto-continued (bounded by `MAX_CONTINUATIONS`) and the parts
+  are stitched before rendering. A server error that carries an HTTP status (e.g. llama.cpp's
+  500 when tool-call JSON is truncated at the token limit) is fed back into the conversation
+  (bounded by `MAX_API_RECOVERIES`) so the model can retry — typically by writing a large
+  file in parts via `write_file(append=true)`. Errors with no status (server unreachable)
+  still fail the turn immediately.
 
 A turn containing an image is routed to `vision_tier` if one is configured.
 
@@ -337,7 +350,7 @@ annotated starter.
 |---|---|---|
 | `models_dir` | `~/.loca/models` | Folder scanned for `.gguf` files |
 | `base_url` / `model` / `api_key` | LM Studio defaults | Remote OpenAI-compatible endpoint (alternative to local files) |
-| `temperature` / `max_tokens` | 0.2 / 4096 | Generation defaults (per-family sampling overrides for local gguf) |
+| `temperature` / `max_tokens` | 0.2 / 8192 | Generation defaults (per-family sampling overrides for local gguf); max_tokens is effort-scaled ½×–2× per request |
 | `max_retries` / `retry_base_delay` | 2 / 0.5 | Retry transient model/network errors with exponential backoff (0 disables) |
 | `permission_mode` | `ask` | `ask` / `allowlist` / `auto` |
 | `allow_rules` / `deny_rules` / `ask_rules` | – | Fine-grained `Tool(glob)` rules |

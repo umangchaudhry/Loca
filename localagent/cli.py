@@ -26,11 +26,11 @@ HELP = """\
 [bold]Commands[/bold]
   /help            Show this help
   /init            Download + configure models for this machine (by RAM)
-  /mode [m]        Show or set permission mode: ask | allowlist | auto
+  /mode [m]        Set permission mode: ask | allowlist | auto (no arg = picker)
   /plan [on|off]   Toggle read-only plan mode
-  /effort [level]  Show or set effort: low | medium | high | max
-  /route [m]       Show or set routing mode: manual | auto
-  /tier [name]     Show or set the default model tier
+  /effort [level]  Set effort: low | medium | high | max (no arg = picker)
+  /route [m]       Set routing mode: manual | auto (no arg = picker)
+  /tier [name]     Set the default model tier (no arg = picker)
   /models          List model tiers and what the server currently has loaded
   /model [name]    Set the model id of the current default tier
   /skills          List installed skills (run one with /<skill-name> [args])
@@ -119,6 +119,36 @@ def _local_models_text(config) -> str:
     return "\n".join(lines)
 
 
+# One-line hints shown in the arrow-key pickers (bare /effort, /mode, /route).
+_EFFORT_HINTS = {
+    "low": "fast & minimal — cheap tier, fewest steps",
+    "medium": "balanced — verify the important parts",
+    "high": "thorough — power tier, more steps, verify work",
+    "max": "most rigorous — deep verification, sub-agents",
+}
+_MODE_HINTS = {
+    "ask": "approve every shell command / file write",
+    "allowlist": "auto-run allowlisted commands; ask for the rest",
+    "auto": "run everything without asking",
+}
+_ROUTE_HINTS = {
+    "manual": "always use the default tier",
+    "auto": "classify each task and pick a tier",
+}
+
+
+def _pick(title: str, options: list[str], hints: dict[str, str], current: str) -> str | None:
+    """Arrow-key selection among options with the current value preselected.
+    Returns the chosen option, or None if cancelled (Esc)."""
+    labels = [
+        f"{o} — {hints.get(o, '')}".rstrip(" —") + (" (current)" if o == current else "")
+        for o in options
+    ]
+    default = options.index(current) if current in options else 0
+    idx = repl.select(console, title, labels, default=default)
+    return options[idx] if idx is not None else None
+
+
 def _slash(agent: Agent, line: str) -> bool:
     """Handle a /command. Returns False to signal exit."""
     parts = line.strip().split(maxsplit=1)
@@ -130,6 +160,8 @@ def _slash(agent: Agent, line: str) -> bool:
     if cmd == "/help":
         console.print(HELP)
     elif cmd == "/mode":
+        if not arg:
+            arg = _pick("Permission mode:", list(VALID_MODES), _MODE_HINTS, agent.permissions.mode)
         if arg:
             try:
                 agent.permissions.set_mode(arg)
@@ -145,6 +177,8 @@ def _slash(agent: Agent, line: str) -> bool:
             agent.set_plan_mode(not agent.plan_mode if arg == "" else True)
         console.print(f"Plan mode: [yellow]{'ON' if agent.plan_mode else 'OFF'}[/yellow]")
     elif cmd == "/effort":
+        if not arg:
+            arg = _pick("Effort level:", list(VALID_EFFORT), _EFFORT_HINTS, agent.config.effort)
         if arg:
             try:
                 agent.set_effort(arg)
@@ -154,6 +188,8 @@ def _slash(agent: Agent, line: str) -> bool:
         else:
             console.print(f"Effort: [yellow]{agent.config.effort}[/yellow]")
     elif cmd == "/route":
+        if not arg:
+            arg = _pick("Routing mode:", list(VALID_ROUTING), _ROUTE_HINTS, agent.config.routing_mode) or ""
         if arg:
             if arg not in VALID_ROUTING:
                 console.print(f"[red]routing mode must be one of {VALID_ROUTING}[/red]")
@@ -165,6 +201,9 @@ def _slash(agent: Agent, line: str) -> bool:
         else:
             console.print(f"Routing mode: [yellow]{agent.config.routing_mode}[/yellow]")
     elif cmd == "/tier":
+        if not arg and len(agent.models.tiers()) > 1:
+            hints = {t: agent.models.spec(t).description for t in agent.models.tiers()}
+            arg = _pick("Default tier:", agent.models.tiers(), hints, agent.models.default_tier()) or ""
         if arg:
             if not agent.models.has_tier(arg):
                 console.print(f"[red]Unknown tier. Tiers: {', '.join(agent.models.tiers())}[/red]")
@@ -293,7 +332,9 @@ def _interactive(agent: Agent) -> None:
     session = repl.build_session(agent, console)
 
     def read() -> str:
-        return session.prompt("\n› ") if session is not None else input("\n› ")
+        if session is not None:
+            return repl.prompt_in_box(session, console)
+        return input("\n› ")
 
     while True:
         try:

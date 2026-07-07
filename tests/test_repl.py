@@ -43,3 +43,38 @@ def test_suspend_interrupt_is_noop_when_inactive():
     # With no turn running, the context manager must just yield without error.
     with repl.suspend_interrupt():
         pass
+
+
+def test_prompt_in_box_draws_borders_and_returns_text():
+    import io
+
+    from rich.console import Console
+
+    class FakeSession:
+        def prompt(self, message=None, **kwargs):
+            return "hello"
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=40)
+    assert repl.prompt_in_box(FakeSession(), console) == "hello"
+    out = buf.getvalue()
+    assert "╭" in out and "╮" in out  # top border
+    assert "╰" in out and "╯" in out  # box closed in the transcript
+
+
+def test_prompt_in_box_closes_box_on_interrupt():
+    import io
+
+    from rich.console import Console
+
+    class FakeSession:
+        def prompt(self, message=None, **kwargs):
+            raise KeyboardInterrupt
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=40)
+    try:
+        repl.prompt_in_box(FakeSession(), console)
+    except KeyboardInterrupt:
+        pass
+    assert "╰" in buf.getvalue()  # never leaves a dangling open box

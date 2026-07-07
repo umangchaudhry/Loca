@@ -53,11 +53,14 @@ def _msg(content=None, tool_calls=None):
 
 
 class FakeClient:
+    max_tokens = 8192  # mirrors LLMClient's attribute (base for effort scaling)
+
     def __init__(self, scripted):
         self.scripted = scripted
         self.i = 0
 
-    def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None):
+    def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
+             max_tokens=None):
         m = self.scripted[min(self.i, len(self.scripted) - 1)]
         self.i += 1
         return m
