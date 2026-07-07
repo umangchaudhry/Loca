@@ -165,20 +165,24 @@ def _write_file(args: dict[str, Any], ctx: ToolContext) -> str:
         return _PLAN_BLOCK
     path = ctx.resolve(args["path"])
     content = args["content"]
+    append = bool(args.get("append")) and path.is_file()
     # Overwriting an existing file you never read can clobber content you only
-    # imagined. Require a prior read first (new files are fine).
-    if path.is_file() and ctx.config.require_read_before_edit and not ctx.is_seen(path):
+    # imagined. Require a prior read first (new files are fine, and appending
+    # never destroys existing bytes — it's how large files get written in parts).
+    if path.is_file() and not append and ctx.config.require_read_before_edit and not ctx.is_seen(path):
         return _read_first_msg(path)
-    action = "Overwrite" if path.exists() else "Create"
+    action = "Append to" if append else ("Overwrite" if path.exists() else "Create")
     old = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-    _show_diff(ctx, path, old, content)
+    new = old + content if append else content
+    _show_diff(ctx, path, old, new)
     ok, reason = ctx.permissions.gate_path("write_file", path, f"{action} {path} ({len(content)} chars)")
     if not ok:
         return reason or "Denied: file was not written."
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    path.write_text(new, encoding="utf-8")
     ctx.mark_seen(path)  # the model now knows this file's contents
-    return f"Wrote {len(content)} chars to {path}"
+    verb = "Appended" if append else "Wrote"
+    return f"{verb} {len(content)} chars to {path}"
 
 
 def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
@@ -281,12 +285,20 @@ TOOLS = [
     ),
     Tool(
         name="write_file",
-        description="Create or overwrite a file with the given content. Subject to the active permission mode.",
+        description=(
+            "Create or overwrite a file with the given content. Set append=true to add to "
+            "the end of an existing file instead — write large files in parts this way. "
+            "Subject to the active permission mode."
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "content": {"type": "string"},
+                "append": {
+                    "type": "boolean",
+                    "description": "Append to an existing file instead of overwriting. Default false.",
+                },
             },
             "required": ["path", "content"],
         },

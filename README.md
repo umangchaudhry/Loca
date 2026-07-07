@@ -152,6 +152,10 @@ runs, sweeping refactors — raise them in `loca.toml`:
 - **`max_tokens`** caps a single response, **including a reasoning model's thinking**. At
   `high`/`max` effort a thinking model (e.g. Qwen3.6, gpt-oss) can spend most of the budget
   reasoning and get cut off before it acts — set `max_tokens = 8192` (or more) for those.
+  Loca recovers automatically when the cap bites: an answer cut off mid-text is continued
+  (up to 3 times) and stitched back together, and a tool call the server rejects because
+  its JSON got truncated is fed back to the model to retry in smaller pieces (`write_file`
+  supports `append` for exactly this). Raising `max_tokens` just avoids the extra round trips.
 - **`max_steps`** / **`subagent_max_steps`** cap tool calls per turn; raise them so a long
   pipeline isn't stopped early. Or keep them low and let **sub-agents** fan the work out —
   each gets its own step budget and a clean context, which also avoids one long turn

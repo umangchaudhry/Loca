@@ -68,6 +68,18 @@ def reasoning_content_of(obj: Any) -> str | None:
     return rc
 
 
+def _normalize_message(msg: Any, finish_reason: str | None) -> SimpleNamespace:
+    """Flatten a message into a plain namespace carrying the choice's
+    ``finish_reason``, so callers can detect a response cut off by max_tokens
+    ("length") and continue it instead of silently truncating."""
+    return SimpleNamespace(
+        content=getattr(msg, "content", None),
+        tool_calls=getattr(msg, "tool_calls", None) or None,
+        reasoning_content=reasoning_content_of(msg),
+        finish_reason=finish_reason,
+    )
+
+
 class LLMClient:
     def __init__(
         self,
@@ -164,7 +176,8 @@ class LLMClient:
             kwargs["tool_choice"] = "auto"
         if not stream:
             resp = self._create(**kwargs)
-            return resp.choices[0].message
+            choice = resp.choices[0]
+            return _normalize_message(choice.message, getattr(choice, "finish_reason", None))
         return self._chat_streaming(kwargs, on_text)
 
     def _chat_streaming(self, kwargs: dict[str, Any], on_text: Callable[[str, bool], None] | None) -> Any:
@@ -203,17 +216,21 @@ class LLMClient:
             # Some servers reject streaming + tools; fall back to a normal call.
             # One-shot here — the outer loop owns transient retries.
             resp = self.client.chat.completions.create(**kwargs)
-            msg = resp.choices[0].message
-            rc = reasoning_content_of(msg)
-            if rc:
-                emit(rc, True)
+            choice = resp.choices[0]
+            msg = _normalize_message(choice.message, getattr(choice, "finish_reason", None))
+            if msg.reasoning_content:
+                emit(msg.reasoning_content, True)
             if msg.content:
                 emit(msg.content, False)
             return msg
 
+        finish_reason: str | None = None
         for chunk in stream:
             if not chunk.choices:
                 continue
+            fr = getattr(chunk.choices[0], "finish_reason", None)
+            if fr:
+                finish_reason = fr
             delta = chunk.choices[0].delta
             rtext = reasoning_content_of(delta)  # the model's thinking
             if rtext:
@@ -246,6 +263,7 @@ class LLMClient:
             content="".join(content_parts) or None,
             tool_calls=tool_calls or None,
             reasoning_content="".join(reasoning_parts) or None,
+            finish_reason=finish_reason,
         )
 
 

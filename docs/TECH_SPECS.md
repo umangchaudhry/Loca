@@ -237,8 +237,10 @@ approve.
 - **Read-before-edit grounding**: `write_file` (overwrite) and `edit_file` refuse to touch a
   file the model hasn't read this session — it can't blindly change something it only
   imagined. `ToolContext.seen_files` tracks reads (and `@mention`ed files count as read);
-  toggle with `require_read_before_edit`. New-file creation is exempt. (Caveat: a shell `sed`
-  / `>` bypasses this, and the set isn't persisted across `/resume`.)
+  toggle with `require_read_before_edit`. New-file creation is exempt, and so is
+  `write_file(append=true)` — appending can't clobber unseen content, and it's how large
+  files are written in parts. (Caveat: a shell `sed` / `>` bypasses this, and the set isn't
+  persisted across `/resume`.)
 - **Markdown rendering**: the main agent's answers render through `rich.markdown`
   (syntax-highlighted code, lists, headings) by default (`render_markdown`); reasoning still
   streams live and dimmed, and the answer is rendered once when complete.
@@ -259,6 +261,13 @@ approve.
   `high`/`max` effort, raise `max_tokens` to ≥ 8192 so a thinking model has room to reason
   *and* act (otherwise it can be cut off mid-thought), and raise `max_steps`, or fan work to
   sub-agents (each gets its own budget and clean context).
+- **Truncation recovery** (`agent.py`): the client surfaces `finish_reason`; a text answer
+  that ends with `"length"` is auto-continued (bounded by `MAX_CONTINUATIONS`) and the parts
+  are stitched before rendering. A server error that carries an HTTP status (e.g. llama.cpp's
+  500 when tool-call JSON is truncated at the token limit) is fed back into the conversation
+  (bounded by `MAX_API_RECOVERIES`) so the model can retry — typically by writing a large
+  file in parts via `write_file(append=true)`. Errors with no status (server unreachable)
+  still fail the turn immediately.
 
 A turn containing an image is routed to `vision_tier` if one is configured.
 
