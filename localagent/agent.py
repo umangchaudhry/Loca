@@ -139,6 +139,10 @@ class AgentRunner:
 
         for _ in range(max_steps):
             client = self.core.models.client(self.tier)
+            # Scale the response cap with effort — thinking counts against it, and
+            # effort raises the thinking budget, so the ceiling must rise too.
+            token_scale = EFFORT_PROFILES[self.core.config.effort]["token_scale"]
+            max_tokens = max(1, int(round(client.max_tokens * token_scale)))
             # "Thinking…" spinner for the main agent, cleared on the first streamed
             # token (or when the call returns tool calls) — makes "thinking" visible
             # and distinct from "doing" (the → tool activity lines).
@@ -179,6 +183,7 @@ class AgentRunner:
                         stream=streaming,
                         on_text=on_text,
                         reasoning=reasoning,
+                        max_tokens=max_tokens,
                     )
                 finally:
                     _stop_spinner()  # also stops on tool-only responses and on interrupt

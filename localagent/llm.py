@@ -150,6 +150,7 @@ class LLMClient:
         stream: bool = False,
         on_text: Callable[[str, bool], None] | None = None,
         reasoning: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
     ) -> Any:
         """Send a chat completion request; return the first choice's message.
 
@@ -157,12 +158,14 @@ class LLMClient:
         model's thinking (which llama.cpp surfaces in ``reasoning_content``) is flagged
         is_reasoning=True. ``reasoning`` carries per-request reasoning controls, e.g.
         ``{"reasoning_effort": "high"}`` for gpt-oss; they're sent raw to the server.
+        ``max_tokens`` overrides the client default for this request (the agent scales
+        it by effort — effort can change mid-session, so it can't be baked in here).
         """
         kwargs: dict[str, Any] = {
             "model": self.resolve_model(),
             "messages": messages,
             "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "max_tokens": max_tokens or self.max_tokens,
         }
         if self.sampling.get("top_p") is not None:
             kwargs["top_p"] = self.sampling["top_p"]

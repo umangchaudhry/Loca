@@ -78,8 +78,12 @@ class FakeClient:
     def __init__(self, scripted):
         self.scripted = scripted
         self.calls = 0
+        self.max_tokens = 8192  # mirrors LLMClient's attribute (base for effort scaling)
+        self.seen_max_tokens = []
 
-    def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None):
+    def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
+             max_tokens=None):
+        self.seen_max_tokens.append(max_tokens)
         item = self.scripted[min(self.calls, len(self.scripted) - 1)]
         self.calls += 1
         if isinstance(item, Exception):
@@ -114,6 +118,20 @@ def test_continuation_is_bounded(make_agent):
     # Initial response + MAX_CONTINUATIONS follow-ups, then it stops asking.
     assert client.calls == 1 + MAX_CONTINUATIONS
     assert result == "part." * (1 + MAX_CONTINUATIONS)
+
+
+def test_max_tokens_scales_with_effort(make_agent):
+    # Thinking counts against max_tokens and effort raises the thinking budget,
+    # so the per-request cap must scale with effort too (½× low … 2× max).
+    agent = make_agent()
+    tier = agent.models.default_tier()
+    client = FakeClient([_msg(content="ok")])
+    agent.models._clients[tier] = client
+
+    for effort, expected in (("low", 4096), ("medium", 8192), ("high", 12288), ("max", 16384)):
+        agent.set_effort(effort)
+        agent.run_turn("hi")
+        assert client.seen_max_tokens[-1] == expected, effort
 
 
 class _ServerRejected(Exception):
