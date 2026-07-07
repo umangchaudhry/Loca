@@ -45,7 +45,7 @@ def test_suspend_interrupt_is_noop_when_inactive():
         pass
 
 
-def test_prompt_in_box_draws_borders_and_returns_text():
+def test_prompt_area_draws_rules_and_returns_text():
     import io
 
     from rich.console import Console
@@ -56,13 +56,13 @@ def test_prompt_in_box_draws_borders_and_returns_text():
 
     buf = io.StringIO()
     console = Console(file=buf, force_terminal=False, width=40)
-    assert repl.prompt_in_box(FakeSession(), console) == "hello"
+    assert repl.prompt_area(FakeSession(), console) == "hello"
     out = buf.getvalue()
-    assert "╭" in out and "╮" in out  # top border
-    assert "╰" in out and "╯" in out  # box closed in the transcript
+    assert out.count("─" * 40) == 2  # a full-width rule above and below
+    assert "╭" not in out and "│" not in out  # no corners or walls to misalign
 
 
-def test_prompt_in_box_closes_box_on_interrupt():
+def test_prompt_area_closes_rule_on_interrupt():
     import io
 
     from rich.console import Console
@@ -74,7 +74,7 @@ def test_prompt_in_box_closes_box_on_interrupt():
     buf = io.StringIO()
     console = Console(file=buf, force_terminal=False, width=40)
     try:
-        repl.prompt_in_box(FakeSession(), console)
+        repl.prompt_area(FakeSession(), console)
     except KeyboardInterrupt:
         pass
-    assert "╰" in buf.getvalue()  # never leaves a dangling open box
+    assert buf.getvalue().count("─" * 40) == 2  # never leaves a dangling open rule
