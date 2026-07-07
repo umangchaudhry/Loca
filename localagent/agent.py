@@ -145,8 +145,16 @@ class AgentRunner:
             max_tokens = max(1, int(round(client.max_tokens * token_scale)))
             # "Thinking…" spinner for the main agent, cleared on the first streamed
             # token (or when the call returns tool calls) — makes "thinking" visible
-            # and distinct from "doing" (the → tool activity lines).
-            spinner = console.status("[dim]✻ Thinking…[/dim]", spinner="dots") if not self._is_sub else None
+            # and distinct from "doing" (the → tool activity lines). Skipped when
+            # the live input area is on screen: the spinner's cursor games would
+            # fight the prompt renderer, and the toolbar already shows "working".
+            from . import repl as _repl
+
+            spinner = (
+                console.status("[dim]✻ Thinking…[/dim]", spinner="dots")
+                if not self._is_sub and not _repl.live_input_active()
+                else None
+            )
             if spinner is not None:
                 spinner.start()
             _stopped = {"v": False}

@@ -1,5 +1,6 @@
 """Interactive REPL building blocks: slash-command autocomplete, an always-visible
-mode toolbar, Shift+Tab mode cycling, and Esc-to-interrupt during a running turn.
+mode toolbar, Shift+Tab mode cycling, and a live input area during a running turn
+(type to queue the next message, Esc interrupts, Ctrl-C exits).
 
 `cli._interactive` wires these together. Kept here so `cli.py` stays about commands.
 """
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 import _thread
+from types import SimpleNamespace
 
 # Run "modes" cycled by Shift+Tab. Loca has two underlying concepts — the permission
 # mode (ask/allowlist/auto) and plan mode — which we present as one cycle. allowlist
@@ -59,8 +61,12 @@ def cycle_mode(agent) -> str:
 
 # --- prompt_toolkit pieces (optional dependency) ---------------------------
 
-def build_session(agent, console):
-    """A configured PromptSession, or None if prompt_toolkit isn't available."""
+def build_session(agent, console, *, input=None, output=None):
+    """A configured PromptSession, or None if prompt_toolkit isn't available.
+
+    ``input``/``output`` are prompt_toolkit overrides for tests (pipe input +
+    dummy output let the turn-time bindings run headless).
+    """
     try:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.application.current import get_app
@@ -117,10 +123,16 @@ def build_session(agent, console):
     def toolbar():
         # Rendered directly under the input line: the live bottom rule of the
         # input area (prompt_area prints the rule above), then the mode/hints
-        # info on its own line beneath the rule.
+        # info on its own line beneath the rule. While a turn runs, the same
+        # toolbar shows a working indicator and the turn-time keys instead.
         mode = current_mode_label(agent)
         style = _MODE_STYLE.get(mode, "ansiwhite")
-        hints = "shift+tab cycle · esc interrupt · ctrl-c exit · / commands"
+        if live_input_active():
+            state = "<ansimagenta>✻ working</ansimagenta> · "
+            hints = "enter queue message · shift+tab cycle · esc interrupt · ctrl-c exit"
+        else:
+            state = ""
+            hints = "shift+tab cycle · esc interrupt · ctrl-c exit · / commands"
         try:
             from prompt_toolkit.application.current import get_app
 
@@ -129,7 +141,7 @@ def build_session(agent, console):
             width = 80
         return HTML(
             f"<ansibrightblack>{'─' * width}</ansibrightblack>\n"
-            f" mode: <b><{style}>{mode}</{style}></b>"
+            f" {state}mode: <b><{style}>{mode}</{style}></b>"
             f"<ansibrightblack> · {hints}</ansibrightblack>"
         )
 
@@ -143,6 +155,37 @@ def build_session(agent, console):
     @kb.add("c-d")
     def _(event):
         pass  # Ctrl-D does nothing (exit is Ctrl-C or /exit)
+
+    # Bindings while a turn is running (passed per-call by _LiveTurn). Enter
+    # queues the typed text as the next message instead of submitting; Esc
+    # interrupts the turn; Shift+Tab still cycles mode (permission changes take
+    # effect immediately, from the next tool gate onward).
+    turn_kb = KeyBindings()
+
+    @turn_kb.add("enter", eager=True)  # eager: beat the default accept binding
+    def _(event):
+        ctrl = _ACTIVE
+        text = event.current_buffer.text
+        if not isinstance(ctrl, _LiveTurn) or not text.strip():
+            return
+        ctrl.queued.append(text)
+        ctrl.console.print(f"› (queued) {text}", style="dim", markup=False, highlight=False)
+        event.current_buffer.reset()
+
+    @turn_kb.add("escape", eager=True)  # eager: don't wait for an escape sequence
+    def _(event):
+        ctrl = _ACTIVE
+        if isinstance(ctrl, _LiveTurn):
+            ctrl.interrupt()
+
+    @turn_kb.add("s-tab")
+    def _(event):
+        cycle_mode(agent)
+        event.app.invalidate()
+
+    @turn_kb.add("c-d")
+    def _(event):
+        pass
 
     # Blend into the terminal instead of prompt_toolkit's default grey blocks:
     # transparent backgrounds everywhere, dim meta text, and a reverse-video
@@ -159,21 +202,27 @@ def build_session(agent, console):
         "scrollbar.background": "bg:default",
         "scrollbar.button": "bg:ansibrightblack",
     })
-    return InputSession(
+    session = InputSession(
         history=InMemoryHistory(),
         completer=SlashCompleter(),
         complete_while_typing=True,
         key_bindings=kb,
         bottom_toolbar=toolbar,
         style=style,
+        input=input,
+        output=output,
     )
+    # prompt() kwargs persist on the session, so idle and turn prompts must
+    # each re-pass their own key bindings every call; stash both sets here.
+    session.loca = SimpleNamespace(idle_kb=kb, turn_kb=turn_kb)
+    return session
 
 
 # Dim guide text shown inside the empty input line (vanishes on first keystroke).
 PLACEHOLDER = "Describe a task or ask a question · / for commands · @file to attach"
 
 
-def prompt_area(session, console) -> str:
+def prompt_area(session, console, default: str = "") -> str:
     """Prompt for input between two horizontal rules, so where to type is obvious.
 
     While typing: a printed rule above the input line, then the mode toolbar
@@ -184,15 +233,26 @@ def prompt_area(session, console) -> str:
     the window on big terminals) and sits at the bottom naturally once output
     fills the screen. The toolbar vanishes when the prompt returns, so a closing
     rule is printed (also on Ctrl-C) to keep the separation in the transcript.
+
+    ``default`` pre-fills the input line (a draft typed while the previous turn
+    was running carries over instead of being lost).
     """
     rule = "─" * console.width
     console.print()
     console.print(rule, style="dim", markup=False, highlight=False)
+    app = getattr(session, "app", None)
+    if app is not None:
+        app.erase_when_done = False  # keep the entered text in the transcript
+    kwargs = {"default": default}
+    loca = getattr(session, "loca", None)
+    if loca is not None:
+        kwargs["key_bindings"] = loca.idle_kb  # turn prompts overwrote these
     try:
         return session.prompt(
             [("bold", "› ")],
             prompt_continuation="  ",
             placeholder=[("class:placeholder", PLACEHOLDER)],
+            **kwargs,
         )
     finally:
         console.print(rule, style="dim", markup=False, highlight=False)
@@ -204,10 +264,17 @@ class ReplExit(Exception):
     """Raised to quit the REPL (Ctrl-C during a turn)."""
 
 
-# Interrupt controller for the turn currently running (or None). Interactive
+# Controller for the turn currently running (or None) — a _LiveTurn when the
+# input area stays live, else a _TurnInterrupt (raw-listener fallback). Interactive
 # prompts mid-turn (permission asks, plan approval) call suspend_interrupt() so
-# they can read stdin without fighting the Esc listener.
+# they can read stdin without fighting whichever controller owns it.
 _ACTIVE = None
+
+
+def live_input_active() -> bool:
+    """True while a turn runs with the live input area (used e.g. to skip the
+    Rich status spinner, whose cursor games would fight the prompt renderer)."""
+    return isinstance(_ACTIVE, _LiveTurn)
 
 
 def active_interrupt():
@@ -295,7 +362,10 @@ class _TurnInterrupt:
 
 def run_turn_interruptible(run_fn, console) -> str:
     """Run ``run_fn()`` (a turn) so Esc interrupts it and Ctrl-C exits. Returns
-    'ok' or 'interrupted'; raises ReplExit on Ctrl-C. Plain call when not a TTY."""
+    'ok' or 'interrupted'; raises ReplExit on Ctrl-C. Plain call when not a TTY.
+
+    This is the fallback path (no prompt_toolkit, or no TTY); with a live
+    session, run_turn_live keeps the input area interactive instead."""
     global _ACTIVE
     try:
         import termios
@@ -329,6 +399,265 @@ def run_turn_interruptible(run_fn, console) -> str:
         except Exception:
             pass
         _ACTIVE = None
+
+
+# --- live input area during a turn ------------------------------------------
+#
+# The turn runs on a worker thread while the main thread keeps a prompt_toolkit
+# prompt on screen: the input line and mode toolbar stay visible, typing queues
+# the next message, Shift+Tab cycles mode, Esc interrupts, Ctrl-C exits. The
+# worker's output is routed above the prompt via prompt_toolkit's StdoutProxy.
+
+TURN_PLACEHOLDER = "✻ working — type here to queue the next message"
+
+_TURN_DONE = "__loca_turn_done__"
+_TURN_SUSPEND = "__loca_turn_suspend__"
+
+
+class _CompleteLineWriter:
+    """File adapter that forwards only complete lines while a prompt is on screen.
+
+    StdoutProxy force-flushes partial lines on flush(), and every flush repaints
+    the prompt below the cursor — Rich's flush-per-token streaming would leave
+    the repaint starting mid-line and shred the layout. Holding the tail until
+    its newline arrives keeps repaints line-aligned (output appears line by
+    line). With no app running (prompt suspended for a permission ask) it
+    passes everything straight through, so promptless questions like
+    "…[y/n/a] (n): " stay visible.
+    """
+
+    def __init__(self, proxy):
+        self.proxy = proxy
+        self._tail = ""
+        self._lock = threading.Lock()
+
+    def _app_running(self) -> bool:
+        try:
+            app = self.proxy.app_session.app
+            return app is not None and app.is_running
+        except Exception:
+            return False
+
+    def write(self, data: str) -> int:
+        with self._lock:
+            self._tail += data
+        return len(data)
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._app_running():
+                text, nl, tail = self._tail.rpartition("\n")
+                out = text + nl
+                self._tail = tail
+                # A single line that never ends its paragraph: push it through
+                # rather than holding output hostage (costs one mid-line repaint).
+                if len(self._tail) > 4096:
+                    out += self._tail
+                    self._tail = ""
+            else:
+                out, self._tail = self._tail, ""
+            if out:
+                self.proxy.write(out)
+            self.proxy.flush()
+
+    def close_tail(self) -> None:
+        with self._lock:
+            if self._tail:
+                self.proxy.write(self._tail + "\n")
+                self._tail = ""
+            self.proxy.flush()
+
+    def isatty(self) -> bool:
+        return self.proxy.isatty()
+
+    def fileno(self) -> int:
+        return self.proxy.fileno()
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self.proxy, "encoding", "utf-8")
+
+
+class _LiveTurn:
+    """Keeps the input area alive while a turn runs on a worker thread.
+
+    Main thread: run() drives the turn-mode prompt. Worker thread: the turn
+    itself. pause()/resume() hand stdin to mid-turn prompts (permission asks,
+    plan approval) — the same contract as _TurnInterrupt, so callers of
+    suspend_interrupt() work with either controller.
+    """
+
+    def __init__(self, session, console):
+        self.session = session
+        self.console = console
+        self.queued: list[str] = []  # messages typed while the turn ran
+        self.draft = ""  # unsubmitted input text, carried into the next prompt
+        self.status = "ok"
+        self.done = threading.Event()
+        self.abandoned = False  # main thread left (Ctrl-C) — stop waiting on it
+        self.interrupted = False
+        self.worker: threading.Thread | None = None
+        self._suspend_lock = threading.Lock()  # serialize concurrent pause()rs
+        self._suspend_req = threading.Event()
+        self._granted = threading.Event()
+        self._released = threading.Event()
+        self._main_ack = threading.Event()  # main thread saw `done` and left run()
+
+    # -- worker side -------------------------------------------------------
+    def start(self, run_fn) -> None:
+        def work():
+            try:
+                run_fn()
+            except KeyboardInterrupt:
+                self.status = "interrupted"
+                self.console.print("\n[yellow]⎿ Interrupted.[/yellow]")
+            except Exception as exc:  # mirror the REPL loop's error report
+                self.status = "error"
+                self.console.print(f"[red]Error: {type(exc).__name__}: {exc}[/red]")
+            finally:
+                self.done.set()
+                # Keep nudging until the main thread confirms: a single nudge
+                # can fall in the gap before the prompt app has started running,
+                # and then nothing would ever end the prompt.
+                while not self._main_ack.wait(0.05):
+                    if self.abandoned:
+                        break
+                    self._nudge(_TURN_DONE)
+
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def pause(self) -> None:
+        """Hand stdin to the calling (worker) thread: exit the prompt app and
+        wait until the main thread confirms the terminal is free."""
+        self._suspend_lock.acquire()
+        self._suspend_req.set()
+        while not self._granted.wait(0.05):
+            if self.abandoned:
+                break  # main thread is gone (exiting) — don't wait forever
+            self._nudge(_TURN_SUSPEND)
+        self._granted.clear()
+
+    def resume(self) -> None:
+        self._released.set()
+        self._suspend_lock.release()
+
+    def _nudge(self, result: str) -> None:
+        """Ask the prompt app (if running) to exit with ``result``."""
+        app = getattr(self.session, "app", None)
+        if app is None:
+            return
+        try:
+            if app.is_running and app.loop is not None:
+                app.loop.call_soon_threadsafe(self._exit_app, app, result)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _exit_app(app, result: str) -> None:
+        try:
+            if app.is_running:
+                app.exit(result=result)
+        except Exception:
+            pass
+
+    def interrupt(self) -> None:
+        """Esc: stop the turn but keep the session (called from a key binding)."""
+        if self.interrupted or self.worker is None or not self.worker.is_alive():
+            return
+        self.interrupted = True
+        if self.queued:
+            self.console.print(
+                f"(discarded {len(self.queued)} queued message(s))",
+                style="dim", markup=False, highlight=False,
+            )
+            self.queued.clear()
+        self.console.print("[yellow]⎿ Interrupting…[/yellow]")
+        self._raise_in_worker()
+
+    def _raise_in_worker(self) -> None:
+        """Asynchronously raise KeyboardInterrupt in the worker thread. Takes
+        effect at the next bytecode boundary — a blocking model read may defer
+        it until the next token arrives."""
+        import ctypes
+
+        t = self.worker
+        if t is not None and t.ident is not None and t.is_alive():
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_long(t.ident), ctypes.py_object(KeyboardInterrupt)
+            )
+
+    # -- main-thread side ----------------------------------------------------
+    def run(self) -> None:
+        """Drive the turn-mode prompt until the worker finishes. Raises ReplExit
+        on Ctrl-C (exit Loca, matching the fallback path's behavior)."""
+        while True:
+            if self._suspend_req.is_set():
+                self._suspend_req.clear()
+                self._granted.set()  # terminal is free (no app running here)
+                self._released.wait()
+                self._released.clear()
+                continue
+            if self.done.is_set():
+                break
+            try:
+                self._prompt_once()
+            except KeyboardInterrupt:  # Ctrl-C
+                self.abandoned = True
+                self._main_ack.set()
+                self._raise_in_worker()
+                raise ReplExit()
+        self._main_ack.set()
+        if self.worker is not None:
+            self.worker.join(timeout=5)
+
+    def _prompt_once(self) -> None:
+        loca = self.session.loca
+        self.session.app.erase_when_done = True  # the working prompt is transient
+        try:
+            self.session.prompt(
+                [("bold", "› ")],
+                prompt_continuation="  ",
+                placeholder=[("class:placeholder", TURN_PLACEHOLDER)],
+                key_bindings=loca.turn_kb,
+                default=self.draft,
+            )
+        finally:
+            self.session.app.erase_when_done = False
+            self.draft = self.session.default_buffer.text
+
+
+def run_turn_live(session, run_fn, console) -> _LiveTurn | None:
+    """Run a turn with the input area kept live: output streams above the
+    prompt, typing queues messages, Shift+Tab changes mode, Esc interrupts,
+    Ctrl-C exits (ReplExit). Returns the finished _LiveTurn (.queued / .draft /
+    .status), or None when the fallback path ran (no session / no TTY)."""
+    global _ACTIVE
+    if session is None or getattr(session, "loca", None) is None or not sys.stdin.isatty():
+        run_turn_interruptible(run_fn, console)
+        return None
+
+    from prompt_toolkit.patch_stdout import StdoutProxy
+
+    proxy = StdoutProxy(raw=True)
+    writer = _CompleteLineWriter(proxy)
+    ctrl = _LiveTurn(session, console)
+    old_out, old_err = sys.stdout, sys.stderr
+    _ACTIVE = ctrl
+    sys.stdout = writer  # Rich resolves sys.stdout dynamically → output goes
+    sys.stderr = writer  # above the live prompt from any thread
+    try:
+        ctrl.start(run_fn)
+        ctrl.run()
+        return ctrl
+    finally:
+        _ACTIVE = None
+        sys.stdout, sys.stderr = old_out, old_err
+        try:
+            writer.close_tail()
+            proxy.close()
+        except Exception:
+            pass
 
 
 # --- inline arrow-key selection (used for plan approval) -------------------

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections import deque
 from pathlib import Path
 
 from rich.console import Console
@@ -373,21 +374,30 @@ def _mcp_prompt_args(manager, name: str, arg: str) -> dict:
 
 def _interactive(agent: Agent) -> None:
     session = repl.build_session(agent, console)
+    pending: deque[str] = deque()  # messages queued while a turn was running
+    draft = ""  # input typed but not submitted during a turn
 
     def read() -> str:
+        nonlocal draft
         if session is not None:
-            return repl.prompt_area(session, console)
+            text = repl.prompt_area(session, console, default=draft)
+            draft = ""
+            return text
         return input("\n› ")
 
     while True:
-        try:
-            line = read()
-        except KeyboardInterrupt:  # Ctrl-C quits
-            console.print("\n[dim]Bye.[/dim]")
-            return
-        except EOFError:  # Ctrl-D no longer quits
-            console.print("[dim](Ctrl-C or /exit to quit)[/dim]")
-            continue
+        if pending:
+            line = pending.popleft()
+            console.print(f"› {line}", style="bold", markup=False, highlight=False)
+        else:
+            try:
+                line = read()
+            except KeyboardInterrupt:  # Ctrl-C quits
+                console.print("\n[dim]Bye.[/dim]")
+                return
+            except EOFError:  # Ctrl-D no longer quits
+                console.print("[dim](Ctrl-C or /exit to quit)[/dim]")
+                continue
         if not line.strip():
             continue
         if line.strip().startswith("/"):
@@ -400,8 +410,12 @@ def _interactive(agent: Agent) -> None:
             if attached:
                 console.print(f"[dim](attached: {', '.join(attached)})[/dim]")
                 agent.note_seen_paths(attached)  # attached files count as read
-            # Run the turn so Esc interrupts it and Ctrl-C quits.
-            repl.run_turn_interruptible(lambda: agent.run_turn(content), console)
+            # Run the turn with the input area kept live: typing queues the next
+            # message, Shift+Tab changes mode, Esc interrupts, Ctrl-C quits.
+            turn = repl.run_turn_live(session, lambda: agent.run_turn(content), console)
+            if turn is not None:
+                pending.extend(turn.queued)
+                draft = turn.draft
             console.print(f"[dim]· {agent.status_line()}[/dim]")
         except (repl.ReplExit, KeyboardInterrupt):  # Ctrl-C during a turn quits
             console.print("\n[dim]Bye.[/dim]")
