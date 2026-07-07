@@ -51,15 +51,34 @@ def test_prompt_area_draws_rules_and_returns_text():
     from rich.console import Console
 
     class FakeSession:
+        def __init__(self):
+            self.kwargs = {}
+
         def prompt(self, message=None, **kwargs):
+            self.kwargs = kwargs
             return "hello"
 
     buf = io.StringIO()
     console = Console(file=buf, force_terminal=False, width=40)
-    assert repl.prompt_area(FakeSession(), console) == "hello"
+    fake = FakeSession()
+    assert repl.prompt_area(fake, console) == "hello"
     out = buf.getvalue()
     assert out.count("─" * 40) == 2  # a full-width rule above and below
     assert "╭" not in out and "│" not in out  # no corners or walls to misalign
+    # The empty input shows dim guide text so people know to type there.
+    assert fake.kwargs.get("placeholder") == [("class:placeholder", repl.PLACEHOLDER)]
+
+
+def test_toolbar_renders_rule_then_info_line(make_agent):
+    from prompt_toolkit.formatted_text import to_formatted_text
+
+    agent = make_agent(permission_mode="ask")
+    session = repl.build_session(agent, agent.console)
+    text = "".join(t for _, t in to_formatted_text(session.bottom_toolbar()))
+    lines = text.split("\n")
+    assert len(lines) == 2
+    assert set(lines[0]) == {"─"}  # first line: the input area's bottom rule
+    assert "mode: ask" in lines[1] and "shift+tab" in lines[1]  # info below it
 
 
 def test_prompt_area_closes_rule_on_interrupt():

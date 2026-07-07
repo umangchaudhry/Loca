@@ -92,22 +92,22 @@ def build_session(agent, console):
                                      display_meta=meta)
 
     def toolbar():
-        # Rendered directly under the input line — the live bottom rule of the
-        # input area (prompt_area prints the rule above).
+        # Rendered directly under the input line: the live bottom rule of the
+        # input area (prompt_area prints the rule above), then the mode/hints
+        # info on its own line beneath the rule.
         mode = current_mode_label(agent)
         style = _MODE_STYLE.get(mode, "ansiwhite")
         hints = "shift+tab cycle · esc interrupt · ctrl-c exit · / commands"
-        plain = f"─ mode: {mode} ─ {hints} "
         try:
             from prompt_toolkit.application.current import get_app
 
             width = get_app().output.get_size().columns
         except Exception:
             width = 80
-        pad = "─" * max(0, width - len(plain))
         return HTML(
-            f"<ansibrightblack>─</ansibrightblack> mode: <b><{style}>{mode}</{style}></b> "
-            f"<ansibrightblack>─ {hints} {pad}</ansibrightblack>"
+            f"<ansibrightblack>{'─' * width}</ansibrightblack>\n"
+            f" mode: <b><{style}>{mode}</{style}></b>"
+            f"<ansibrightblack> · {hints}</ansibrightblack>"
         )
 
     kb = KeyBindings()
@@ -125,6 +125,7 @@ def build_session(agent, console):
     # transparent backgrounds everywhere, dim meta text, and a reverse-video
     # highlight only on the currently-selected completion row.
     style = Style.from_dict({
+        "placeholder": "ansibrightblack italic",
         "bottom-toolbar": "noreverse bg:default",
         "bottom-toolbar.text": "noreverse bg:default",
         "completion-menu": "bg:default",
@@ -145,20 +146,37 @@ def build_session(agent, console):
     )
 
 
-def prompt_area(session, console) -> str:
-    """Prompt for input between two horizontal rules, so where to type is obvious.
+# Dim guide text shown inside the empty input line (vanishes on first keystroke).
+PLACEHOLDER = "Describe a task or ask a question · / for commands · @file to attach"
 
-    While typing: a printed rule above the input line, and the mode toolbar
-    directly beneath as the rule below. No side walls or corners — nothing to
-    misalign on wrap or resize. The toolbar vanishes when the prompt returns,
-    so a closing rule is printed (also on Ctrl-C) to keep the separation in
-    the transcript.
+
+def prompt_area(session, console) -> str:
+    """Prompt for input between two horizontal rules, pinned to the bottom of
+    the terminal window so where to type is always obvious.
+
+    While typing: a printed rule above the input line, then the mode toolbar
+    beneath rendering the rule below plus a mode/hints info line. An empty input
+    shows dim placeholder text as a guide. No side walls or corners — nothing to
+    misalign on wrap or resize. The toolbar vanishes when the prompt returns, so
+    a closing rule is printed (also on Ctrl-C) to keep the separation in the
+    transcript.
     """
     rule = "─" * console.width
-    console.print()
+    if console.is_terminal:
+        # Pin the input area to the bottom row: cursor-down (CUD) clamps at the
+        # last row without scrolling, so a huge move lands there; the toolbar
+        # lines below then scroll the screen just enough to make room.
+        console.file.write("\x1b[9999B")
+        console.file.flush()
+    else:
+        console.print()
     console.print(rule, style="dim", markup=False, highlight=False)
     try:
-        return session.prompt([("bold", "› ")], prompt_continuation="  ")
+        return session.prompt(
+            [("bold", "› ")],
+            prompt_continuation="  ",
+            placeholder=[("class:placeholder", PLACEHOLDER)],
+        )
     finally:
         console.print(rule, style="dim", markup=False, highlight=False)
 
