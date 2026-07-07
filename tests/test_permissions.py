@@ -69,3 +69,29 @@ def test_workspace_sandbox(tmp_path):
     m = mgr(tmp_path, permission_mode="auto")
     assert m.gate_path("write_file", tmp_path / "inside.txt", "write")[0] is True
     assert m.gate_path("write_file", tmp_path.parent / "outside.txt", "write")[0] is False
+
+
+def test_prompt_renders_brackets_literally(tmp_path, monkeypatch):
+    # Rich markup must not eat the [y]/[n]/[a] mnemonics or bracket globs in the
+    # command itself (regression: prompt showed "es / o / lways allow ...").
+    from contextlib import nullcontext
+
+    import localagent.repl as repl
+    from localagent.permissions import Prompt
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(repl, "suspend_interrupt", nullcontext)
+
+    buf = io.StringIO()
+    console = Console(file=buf, force_terminal=False, width=200)
+    m = PermissionManager(Config(workspace=str(tmp_path)), console, tmp_path)
+
+    def fake_ask(prompt, choices=None, default=None):
+        console.print(prompt)  # render the hint the way Prompt.ask would
+        return "n"
+
+    monkeypatch.setattr(Prompt, "ask", fake_ask)
+    m.gate_shell('find . -name "*.py[co]"')
+    out = buf.getvalue()
+    assert "[y]es / [n]o / [a]lways allow this command" in out
+    assert '"*.py[co]"' in out

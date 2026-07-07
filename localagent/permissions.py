@@ -23,6 +23,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Prompt
 
 from .config import Config
@@ -154,12 +155,12 @@ class PermissionManager:
         outside = self.config.restrict_to_workspace and not self._within_workspace(path)
         if outside or decision == "ask" or self.mode == "ask":
             note = "  [bold red](outside workspace)[/bold red]" if outside else ""
-            ok = self._prompt(f"Allow file change?\n  [bold]{action}[/bold]{note}")
+            ok = self._prompt(f"Allow file change?\n  [bold]{escape(action)}[/bold]{note}")
             return ok, (None if ok else "Denied by user.")
         return True, None  # allowlist / auto, inside workspace, no ask rule
 
     def _ask_shell(self, command: str) -> tuple[bool, str | None]:
-        ok = self._prompt(f"Run shell command?\n  [bold]{command}[/bold]", command)
+        ok = self._prompt(f"Run shell command?\n  [bold]{escape(command)}[/bold]", command)
         return ok, (None if ok else "Denied by user.")
 
     # -- prompt ----------------------------------------------------------
@@ -182,9 +183,10 @@ class PermissionManager:
             choices = ["y", "n"]
             if command is not None:
                 choices.append("a")  # always-allow this binary for the session
-                hint = "[y]es / [n]o / [a]lways allow this command"
+                # \[ stops Rich from eating the mnemonic brackets as markup tags.
+                hint = r"\[y]es / \[n]o / \[a]lways allow this command"
             else:
-                hint = "[y]es / [n]o"
+                hint = r"\[y]es / \[n]o"
             answer = Prompt.ask(f"  {hint}", choices=choices, default="n").lower()
             if answer == "a" and command is not None:
                 binary = self._binary_of(command)

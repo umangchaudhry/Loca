@@ -135,11 +135,25 @@ def build_system_prompt(
 
     parts.append("\nAvailable skills:\n" + skills.catalog())
 
+    from .memory import USER_MEMORY
+
+    parts.append(
+        "\nMemory (persistent notes, loaded into this prompt every session):\n"
+        f"- User-global memory: {USER_MEMORY} — preferences and standing rules that "
+        "apply to ALL projects (e.g. 'always work on a new branch').\n"
+        f"- Project memory: {workspace / config.memory_file} — conventions and facts "
+        "for this project only.\n"
+        "- When the user states a standing rule or preference ('always X', 'from now "
+        "on', 'remember this'), persist it: append a short bullet to the user-global "
+        "file if it should hold everywhere, or to the project file if it is specific "
+        "to this project. Create the file if it doesn't exist; keep existing notes "
+        "intact. A global rule takes effect in every project automatically — there is "
+        "no need to visit or edit other projects to apply it."
+    )
+
     memory = _load_memory(config, workspace)
     if memory:
-        parts.append(
-            "\nProject memory (persistent notes from " f"{config.memory_file}):\n" + memory
-        )
+        parts.append("\nMemory contents:\n" + memory)
 
     return "\n".join(parts)
 
