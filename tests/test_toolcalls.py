@@ -1,6 +1,6 @@
 import json
 
-from localagent.toolcalls import recover_tool_calls, strip_tool_call_text
+from localagent.toolcalls import merge_tool_calls, recover_tool_calls, strip_tool_call_text
 
 
 def _args(call):
@@ -45,3 +45,22 @@ def test_strip_tool_call_text():
     stripped = strip_tool_call_text(leak)
     assert "function=" not in stripped and "tool_call" not in stripped
     assert stripped == "Sure."
+
+
+def test_merge_appends_new_calls_after_native():
+    native = recover_tool_calls("<function=read_file><parameter=path>a.py</parameter></function>")
+    leaked = recover_tool_calls("<function=read_file><parameter=path>b.py</parameter></function>")
+    merged = merge_tool_calls(native, leaked)
+    assert [_args(c)["path"] for c in merged] == ["a.py", "b.py"]
+
+
+def test_merge_drops_duplicates_despite_json_formatting():
+    # Same tool + same arguments must dedupe even when the JSON encoding differs
+    # (key order / whitespace), since one side is server-parsed and one recovered.
+    native = recover_tool_calls(
+        '<tool_call>{"name": "edit_file", "arguments": {"path": "a.py", "old_string": "x"}}</tool_call>'
+    )
+    dup = recover_tool_calls(
+        '<tool_call>{"name": "edit_file", "arguments": {"old_string": "x", "path": "a.py"}}</tool_call>'
+    )
+    assert len(merge_tool_calls(native, dup)) == 1
