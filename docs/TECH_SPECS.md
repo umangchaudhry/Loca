@@ -260,8 +260,9 @@ approve.
   budget (8192 tokens at `high`, uncapped at `max` — `localmodels.py`); a fixed cap would
   let the model think past its own output ceiling.
 - **Tuning for long tasks**: `max_steps` / `subagent_max_steps` cap tool calls per turn and
-  `max_tokens` (default 8192, effort-scaled per request in `AgentRunner._run`) caps each
-  completion. The caps bound latency and runaway loops — a limit, not a reservation — and
+  `max_tokens` (default 8192, effort-scaled per request in `AgentRunner._run`, and clamped
+  to the tier's context window minus the prompt — never asking for more output than fits)
+  caps each completion. The caps bound latency and runaway loops — a limit, not a reservation — and
   for very long runs you can raise them, or fan work to sub-agents (each gets its own
   budget and clean context).
 - **Truncation recovery** (`agent.py`): the client surfaces `finish_reason`; a text answer

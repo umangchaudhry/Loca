@@ -134,6 +134,22 @@ def test_max_tokens_scales_with_effort(make_agent):
         assert client.seen_max_tokens[-1] == expected, effort
 
 
+def test_max_tokens_clamped_to_context_window(make_agent):
+    # A response that runs into the end of the context window can't be continued
+    # or compacted — the cap must never exceed what actually fits.
+    agent = make_agent()
+    tier = agent.models.default_tier()
+    agent.models.spec(tier).ctx = 8192  # small window (auto-sized tiers set this)
+    client = FakeClient([_msg(content="ok")])
+    agent.models._clients[tier] = client
+
+    agent.set_effort("max")  # scaled cap would be 16384 — far beyond the window
+    agent.run_turn("hi")
+
+    sent = client.seen_max_tokens[-1]
+    assert 1024 <= sent <= 8192 - 2048
+
+
 class _ServerRejected(Exception):
     status_code = 500
 

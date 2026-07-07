@@ -175,6 +175,15 @@ class AgentRunner:
                             console.print(text, end="", markup=False, highlight=False)
 
             window = self._window()
+            # Clamp the cap to what actually fits in the model's context window:
+            # ctx minus the prompt (~4 chars/token) minus a margin for the system
+            # prompt and tool schemas. A response that runs into the end of the
+            # window can't be continued or compacted — truncating at the cap and
+            # continuing is recoverable; exhausting the context is not.
+            ctx = self.core.models.spec(self.tier).ctx
+            if ctx:
+                room = ctx - _window_chars(window) // 4 - 2048
+                max_tokens = max(1024, min(max_tokens, room))
             try:
                 try:
                     message = client.chat(
@@ -454,13 +463,8 @@ class Agent:
 
     # -- usage / context meter ------------------------------------------
     def record_usage(self, window: list[dict[str, Any]], completion: str | None) -> None:
-        prompt_chars = 0
-        for m in window:
-            prompt_chars += len(_content_text(m.get("content")))
-            for tc in m.get("tool_calls") or []:
-                prompt_chars += len(tc.get("function", {}).get("arguments", "") or "")
         self.usage["requests"] += 1
-        self.usage["prompt_chars"] += prompt_chars
+        self.usage["prompt_chars"] += _window_chars(window)
         self.usage["completion_chars"] += len(completion or "")
 
     def context_report(self) -> str:
@@ -545,12 +549,7 @@ class Agent:
 
     # -- context compaction ---------------------------------------------
     def context_chars(self) -> int:
-        total = 0
-        for m in self.main.messages:
-            total += len(_content_text(m.get("content")))
-            for tc in m.get("tool_calls") or []:
-                total += len(tc.get("function", {}).get("arguments", "") or "")
-        return total
+        return _window_chars(self.main.messages)
 
     def maybe_compact(self) -> None:
         if self.context_chars() > self.config.max_context_chars:
@@ -798,6 +797,16 @@ def _content_text(content: Any) -> str:
             p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
         )
     return content or ""
+
+
+def _window_chars(messages: list[dict[str, Any]]) -> int:
+    """Total prompt characters in a message window (content + tool-call args)."""
+    total = 0
+    for m in messages:
+        total += len(_content_text(m.get("content")))
+        for tc in m.get("tool_calls") or []:
+            total += len(tc.get("function", {}).get("arguments", "") or "")
+    return total
 
 
 def _has_image(content: Any) -> bool:
