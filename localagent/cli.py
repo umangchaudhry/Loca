@@ -18,7 +18,7 @@ from .mentions import build_turn_content
 console = Console()
 
 BANNER = """[bold]Loca[/bold] [dim]v{ver}[/dim] — local AI coding agent
-Model: [cyan]{model}[/cyan]
+{model_line}
 Workspace: [dim]{ws}[/dim]
 Type a request, or [bold]/[/bold] for commands. [dim]Shift+Tab cycles mode · Esc interrupts · Ctrl-C quits.[/dim]"""
 
@@ -97,6 +97,49 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Download a prebuilt llama-server into ~/.loca/bin (no Homebrew), then exit.",
     )
     return p
+
+
+def _banner_model_line(agent: Agent) -> tuple[str, bool]:
+    """The banner's model line and whether setup is still needed.
+
+    Lists EVERY configured tier (default first), not just the default one — a
+    two-tier setup runs two models (e.g. a large main agent plus a small tier
+    for routing, low-effort turns, and compaction summaries), and the banner
+    should say so. Only the default tier is resolved against a server (fail
+    fast without blocking startup on secondary endpoints); other tiers show
+    their configured gguf/model names.
+    """
+    default_tier = agent.models.default_tier()
+    default_spec = agent.models.spec(default_tier)
+    if default_spec.gguf:
+        gguf_path = Path(default_spec.gguf).expanduser()
+        default_name = gguf_path.name if gguf_path.is_file() else None
+    else:
+        try:
+            default_name = agent.models.client().resolve_model()
+        except Exception:
+            default_name = None
+    if default_name is None:
+        return "Model: [cyan](none yet)[/cyan]", True
+
+    tiers = [default_tier] + [t for t in agent.models.tiers() if t != default_tier]
+    if len(tiers) == 1:
+        note = " [dim](llama.cpp · loads on first message)[/dim]" if default_spec.gguf else ""
+        return f"Model: [cyan]{default_name}[/cyan]{note}", False
+
+    pieces = []
+    for tier in tiers:
+        spec = agent.models.spec(tier)
+        if tier == default_tier:
+            name = default_name
+        else:
+            name = Path(spec.gguf).name if spec.gguf else (spec.model or "(auto)")
+        tag = f"{tier} · default" if tier == default_tier else tier
+        pieces.append(f"[cyan]{name}[/cyan] [dim]({tag})[/dim]")
+    note = ""
+    if any(agent.models.spec(t).gguf for t in tiers):
+        note = " [dim]— llama.cpp · loads on first use[/dim]"
+    return "Models: " + " + ".join(pieces) + note, False
 
 
 def _local_models_text(config) -> str:
@@ -440,24 +483,12 @@ def main(argv: list[str] | None = None) -> int:
     # Resolve the default tier's model now so we fail fast with a friendly message.
     # For a managed local gguf, defer starting llama-server until the first message
     # (keeps startup instant); just sanity-check the file is present.
-    needs_setup = False
     setup_hint = (
         "No models yet — run [cyan]/init[/cyan] (or [cyan]loca --init[/cyan]) to set up for "
         "your machine, [cyan]loca --pull <name>[/cyan], or drop a .gguf in "
         f"{resolve_models_dir(config.models_dir)}."
     )
-    default_spec = agent.models.spec(agent.models.default_tier())
-    if default_spec.gguf:
-        gguf_path = Path(default_spec.gguf).expanduser()
-        if gguf_path.is_file():
-            model = f"{gguf_path.name} (llama.cpp · loads on first message)"
-        else:
-            model, needs_setup = "(none yet)", True
-    else:
-        try:
-            model = agent.models.client().resolve_model()
-        except Exception:
-            model, needs_setup = "(none yet)", True
+    model_line, needs_setup = _banner_model_line(agent)
 
     if needs_setup and args.prompt:  # non-interactive can't recover from an empty state
         console.print(f"[red]{setup_hint}[/red]")
@@ -474,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
 
         console.print(
             Panel(
-                BANNER.format(ver=__version__, model=model, ws=agent.workspace),
+                BANNER.format(ver=__version__, model_line=model_line, ws=agent.workspace),
                 border_style="cyan",
             )
         )
