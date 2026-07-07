@@ -63,13 +63,36 @@ def build_session(agent, console):
     """A configured PromptSession, or None if prompt_toolkit isn't available."""
     try:
         from prompt_toolkit import PromptSession
+        from prompt_toolkit.application.current import get_app
         from prompt_toolkit.completion import Completer, Completion
         from prompt_toolkit.formatted_text import HTML
         from prompt_toolkit.history import InMemoryHistory
         from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout.dimension import Dimension
         from prompt_toolkit.styles import Style
     except Exception:
         return None
+
+    class InputSession(PromptSession):
+        def _get_default_buffer_control_height(self) -> Dimension:
+            # Override of a prompt_toolkit internal. The inline renderer always
+            # extends the app to the bottom of the screen (renderer.py uses
+            # max(min_available_height, ...)), and the stock implementation
+            # returns an uncapped Dimension — so the input window absorbs every
+            # spare row as a huge blank block between the input line and the
+            # toolbar. Cap it at the wrapped content height so the toolbar hugs
+            # the input; while the completion menu is open, reserve room for it
+            # instead (the menu floats below the cursor inside this window).
+            buff = self.default_buffer
+            if buff.complete_state is not None and not get_app().is_done:
+                return Dimension(min=self.reserve_space_for_menu)
+            try:
+                cols = max(20, get_app().output.get_size().columns - 2)
+            except Exception:
+                cols = 78
+            lines = (buff.text or " ").splitlines() or [" "]
+            rows = sum(len(line) // cols + 1 for line in lines)
+            return Dimension(min=1, max=max(1, rows))
 
     class SlashCompleter(Completer):
         def get_completions(self, document, complete_event):
@@ -92,22 +115,22 @@ def build_session(agent, console):
                                      display_meta=meta)
 
     def toolbar():
-        # Rendered directly under the input line, so it doubles as the input
-        # box's bottom border while typing (prompt_in_box draws the rest).
+        # Rendered directly under the input line: the live bottom rule of the
+        # input area (prompt_area prints the rule above), then the mode/hints
+        # info on its own line beneath the rule.
         mode = current_mode_label(agent)
         style = _MODE_STYLE.get(mode, "ansiwhite")
         hints = "shift+tab cycle · esc interrupt · ctrl-c exit · / commands"
-        plain = f"╰─ mode: {mode} ─ {hints} "
         try:
             from prompt_toolkit.application.current import get_app
 
             width = get_app().output.get_size().columns
         except Exception:
             width = 80
-        pad = "─" * max(0, width - len(plain) - 1)
         return HTML(
-            f"<ansibrightblack>╰─</ansibrightblack> mode: <b><{style}>{mode}</{style}></b> "
-            f"<ansibrightblack>─ {hints} {pad}╯</ansibrightblack>"
+            f"<ansibrightblack>{'─' * width}</ansibrightblack>\n"
+            f" mode: <b><{style}>{mode}</{style}></b>"
+            f"<ansibrightblack> · {hints}</ansibrightblack>"
         )
 
     kb = KeyBindings()
@@ -125,7 +148,7 @@ def build_session(agent, console):
     # transparent backgrounds everywhere, dim meta text, and a reverse-video
     # highlight only on the currently-selected completion row.
     style = Style.from_dict({
-        "prompt-border": "ansibrightblack",
+        "placeholder": "ansibrightblack italic",
         "bottom-toolbar": "noreverse bg:default",
         "bottom-toolbar.text": "noreverse bg:default",
         "completion-menu": "bg:default",
@@ -136,7 +159,7 @@ def build_session(agent, console):
         "scrollbar.background": "bg:default",
         "scrollbar.button": "bg:ansibrightblack",
     })
-    return PromptSession(
+    return InputSession(
         history=InMemoryHistory(),
         completer=SlashCompleter(),
         complete_while_typing=True,
@@ -146,26 +169,33 @@ def build_session(agent, console):
     )
 
 
-def prompt_in_box(session, console) -> str:
-    """Prompt for input inside a visible box, so where to type is obvious.
+# Dim guide text shown inside the empty input line (vanishes on first keystroke).
+PLACEHOLDER = "Describe a task or ask a question · / for commands · @file to attach"
 
-    Layout while typing: a printed top border, the input line walled with │ (the
-    right wall via rprompt), and the mode toolbar directly beneath doubling as the
-    bottom border. The toolbar vanishes when the prompt returns, so the box is
-    closed with a printed bottom border and the transcript keeps a complete box
-    around what was typed.
+
+def prompt_area(session, console) -> str:
+    """Prompt for input between two horizontal rules, so where to type is obvious.
+
+    While typing: a printed rule above the input line, then the mode toolbar
+    beneath rendering the rule below plus a mode/hints info line — a one-line
+    input area. An empty input shows dim placeholder text as a guide. No side
+    walls or corners — nothing to misalign on wrap or resize. The input flows
+    with the conversation (no forced pinning: an escape-pinned prompt overflowed
+    the window on big terminals) and sits at the bottom naturally once output
+    fills the screen. The toolbar vanishes when the prompt returns, so a closing
+    rule is printed (also on Ctrl-C) to keep the separation in the transcript.
     """
-    bar = "─" * max(2, console.width - 2)
+    rule = "─" * console.width
     console.print()
-    console.print(f"╭{bar}╮", style="dim", markup=False, highlight=False)
+    console.print(rule, style="dim", markup=False, highlight=False)
     try:
         return session.prompt(
-            [("class:prompt-border", "│ "), ("bold", "› ")],
-            prompt_continuation=[("class:prompt-border", "│   ")],
-            rprompt=[("class:prompt-border", "│")],
+            [("bold", "› ")],
+            prompt_continuation="  ",
+            placeholder=[("class:placeholder", PLACEHOLDER)],
         )
     finally:
-        console.print(f"╰{bar}╯", style="dim", markup=False, highlight=False)
+        console.print(rule, style="dim", markup=False, highlight=False)
 
 
 # --- run a turn with Esc-to-interrupt / Ctrl-C-to-exit ---------------------
