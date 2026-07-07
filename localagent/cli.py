@@ -332,7 +332,9 @@ def _interactive(agent: Agent) -> None:
     session = repl.build_session(agent, console)
 
     def read() -> str:
-        return session.prompt("\n› ") if session is not None else input("\n› ")
+        if session is not None:
+            return repl.prompt_in_box(session, console)
+        return input("\n› ")
 
     while True:
         try:
