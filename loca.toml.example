@@ -110,7 +110,8 @@ search_provider = "auto"        # auto | duckduckgo | tavily | brave | serpapi
 
 # --- Managed local inference (OPTIONAL, no LM Studio needed) -----------------
 # Point a tier at a .gguf file and Loca launches + manages a llama.cpp
-# `llama-server` for it (lazily; killed on exit). Needs the llama-server binary
+# `llama-server` for it (preloaded at startup when it fits memory, else on
+# first use; killed on exit). Needs the llama-server binary
 # on PATH (e.g. `brew install llama.cpp`). Per-tier `base_url` still works too,
 # so you can instead run your own llama-server/Ollama and point Loca at it.
 # llama_server_bin = "llama-server"

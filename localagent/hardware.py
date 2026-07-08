@@ -73,6 +73,19 @@ def auto_ctx(
     return max(_MIN_CTX, min(ctx, native_max))
 
 
+def gpu_budget_bytes(total_ram: int | None = None) -> int:
+    """The GPU's usable share of unified memory on this machine (same fraction
+    auto_ctx budgets against)."""
+    total = total_ram if total_ram is not None else total_ram_bytes()
+    return int(_GPU_FRACTION * total)
+
+
+def server_bytes(model_bytes: int, ctx_tokens: int, bytes_per_token: int = _KV_PER_TOKEN) -> int:
+    """Approximate resident memory of one llama-server: weights + KV cache +
+    compute buffers. Used to decide how many tiers can be preloaded together."""
+    return model_bytes + ctx_tokens * bytes_per_token + _COMPUTE_BUFFERS
+
+
 def compaction_chars(ctx_tokens: int) -> int:
     """Char budget at which Loca compacts older turns: ~60% of the window (leaving
     room for the system prompt, tool schemas, and the response). ~4 chars/token."""

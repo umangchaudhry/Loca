@@ -523,12 +523,61 @@ class Agent:
         self.config.effort = level
         self.refresh_system()
 
+    def preload_local_models(self) -> list[str]:
+        """Start managed llama-servers at startup instead of on first use.
+
+        Spawns are non-blocking: each model loads in the background while the
+        user types; the first request that needs a tier just waits out whatever
+        loading remains. Returns the tiers whose servers were started.
+
+        The default tier always preloads. Further gguf tiers (the small/router
+        tier also serves auto-routing, low-effort turns, and compaction
+        summaries) preload only while everything started so far still fits the
+        GPU's share of memory TOGETHER — each tier's context was auto-sized
+        assuming it had the machine to itself, so co-loading two big models on
+        a smaller machine would thrash. Tiers that don't fit keep loading
+        lazily on first use. The vision tier stays lazy too: it's only needed
+        when a turn carries an image.
+        """
+        from .hardware import gpu_budget_bytes, kv_bytes_per_token, server_bytes
+
+        candidates = [self.models.default_tier(), self.config.router_tier]
+        candidates += [t for t in self.models.tiers() if t != self.config.vision_tier]
+        budget = gpu_budget_bytes()
+        kv = kv_bytes_per_token(self.config.kv_cache_type)
+        started: list[str] = []
+        seen: set[str] = set()
+        used = 0
+        for tier in candidates:
+            if not tier or tier in seen or not self.models.has_tier(tier):
+                continue
+            seen.add(tier)
+            spec = self.models.spec(tier)
+            if not spec.gguf:
+                continue
+            gguf = Path(spec.gguf).expanduser()
+            if not gguf.is_file():
+                continue
+            # llama-server defaults to a 4k window when ctx is unset.
+            cost = server_bytes(gguf.stat().st_size, spec.ctx or 4096, kv)
+            if started and used + cost > budget:
+                continue  # doesn't fit alongside what's already loading
+            try:
+                self.llama.start(tier, spec)
+            except Exception as exc:
+                self.console.print(f"[yellow]Could not preload tier '{tier}': {exc}[/yellow]")
+                continue
+            started.append(tier)
+            used += cost
+        return started
+
     def use_local_model(self, lm, tier: str | None = None) -> str:
-        """Point a tier at a discovered local .gguf and (re)load it on next use.
+        """Point a tier at a discovered local .gguf and start loading it now.
 
         Updates the tier's gguf path and sampling profile, stops any managed
-        llama-server already running for it, and drops the cached client so the
-        next request spawns a fresh server for the new model.
+        llama-server already running for it, drops the cached client, and
+        spawns a fresh server for the new model right away (loading proceeds
+        in the background; the next request waits for it).
         """
         tier = tier or self.models.default_tier()
         spec = self.models.spec(tier)
@@ -544,6 +593,10 @@ class Agent:
             spec.ctx = 32768
         self.llama.stop(tier)
         self.models._clients.pop(tier, None)
+        try:
+            self.llama.start(tier, spec)
+        except Exception:
+            pass  # surfaced with a friendly error on first use
         self.main.tier = tier
         return tier
 

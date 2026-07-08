@@ -89,8 +89,11 @@ Explicit `[models.*]` config always wins over auto-discovery.
 
 ### Managed llama-server
 
-`servers.py` launches one `llama-server` per active tier, lazily (on first use) and stops it
-on exit. The launch command is:
+`servers.py` launches one `llama-server` per active tier and stops it on exit. At session
+startup Loca preloads the tiers whose weights + KV cache fit the GPU's memory budget
+together (always the default tier; the spawn is non-blocking, so the model loads in the
+background while the user types). Tiers that don't co-fit — e.g. the small tier next to a
+large one on a 48GB Mac — still launch lazily on first use. The launch command is:
 
 ```
 llama-server -m <model.gguf> --host 127.0.0.1 --port <auto> --jinja -ngl 99 -c 32768

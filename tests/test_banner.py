@@ -31,6 +31,25 @@ def test_banner_lists_both_tiers(make_agent, tmp_path):
     assert line.index("big.gguf") < line.index("tiny.gguf")
 
 
+def test_banner_says_which_tiers_preloaded_at_startup(make_agent, tmp_path):
+    models = tmp_path / "models"
+    models.mkdir(exist_ok=True)
+    (models / "tiny.gguf").write_bytes(b"x" * 100)
+    (models / "big.gguf").write_bytes(b"x" * 200)
+    agent = make_agent(
+        models={
+            "small": ModelSpec(gguf=str(models / "tiny.gguf")),
+            "large": ModelSpec(gguf=str(models / "big.gguf")),
+        },
+        default_tier="large",
+    )
+
+    line, _ = cli._banner_model_line(agent, preloaded=["large"])
+
+    assert "large loading now" in line
+    assert "small loads on first use" in line
+
+
 def test_banner_single_model_keeps_singular_label(make_agent, tmp_path):
     models = tmp_path / "models"
     models.mkdir(exist_ok=True)
