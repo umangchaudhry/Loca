@@ -52,9 +52,11 @@ def test_prompt_area_draws_rules_and_returns_text():
 
     class FakeSession:
         def __init__(self):
+            self.message = None
             self.kwargs = {}
 
         def prompt(self, message=None, **kwargs):
+            self.message = message
             self.kwargs = kwargs
             return "hello"
 
@@ -63,8 +65,13 @@ def test_prompt_area_draws_rules_and_returns_text():
     fake = FakeSession()
     assert repl.prompt_area(fake, console) == "hello"
     out = buf.getvalue()
-    assert out.count("─" * 40) == 2  # a full-width rule above and below
+    assert out.count("─" * 40) == 1  # the closing rule, printed once the toolbar is gone
     assert "╭" not in out and "│" not in out  # no corners or walls to misalign
+    # The top rule rides inside the prompt message so it follows the input to
+    # the bottom of the screen (a printed rule would stay with the transcript).
+    fragments = fake.message()
+    assert set(fragments[0][1].rstrip("\n")) == {"─"}
+    assert fragments[-1] == ("bold", "› ")
     # The empty input shows dim guide text so people know to type there.
     assert fake.kwargs.get("placeholder") == [("class:placeholder", repl.PLACEHOLDER)]
 
@@ -112,4 +119,97 @@ def test_prompt_area_closes_rule_on_interrupt():
         repl.prompt_area(FakeSession(), console)
     except KeyboardInterrupt:
         pass
-    assert buf.getvalue().count("─" * 40) == 2  # never leaves a dangling open rule
+    assert buf.getvalue().count("─" * 40) == 1  # the closing rule still prints
+
+
+def test_layout_wraps_root_with_flexible_spacer(make_agent):
+    # The renderer grants an inline app every row from the cursor to the screen
+    # bottom; the spacer soaks up that surplus so the input area sits pinned at
+    # the terminal's bottom rows. It must never contribute preferred height
+    # (accepted frames collapse) and must outweigh the completion menu's
+    # uncapped space reservation.
+    from prompt_toolkit.layout.containers import HSplit, Window
+
+    agent = make_agent()
+    session = repl.build_session(agent, agent.console)
+    root = session.layout.container
+    assert isinstance(root, HSplit)
+    spacer = root.children[0]
+    assert isinstance(spacer, Window)
+    dim = spacer.preferred_height(80, 40)
+    assert dim.min == 0 and dim.preferred == 0 and dim.weight == 1000
+    # Focus stays on the input buffer, and the app runs the wrapped layout.
+    assert session.layout.current_buffer is session.default_buffer
+    assert session.app.layout is session.layout
+
+
+def test_done_render_collapses_spacer(make_agent):
+    # is_done frames are sized by preferred height alone; the spacer must add
+    # nothing, so the accepted prompt collapses back beside the transcript and
+    # scrollback stays gap-free. (Measured inside an event loop: computing the
+    # buffer window's height lazily kicks off history loading.)
+    import asyncio
+
+    agent = make_agent()
+    session = repl.build_session(agent, agent.console)
+    root = session.layout.container
+    inner = root.children[1]
+
+    async def measure():
+        return (
+            root.preferred_height(80, 40).preferred,
+            inner.preferred_height(80, 40).preferred,
+        )
+
+    wrapped, unwrapped = asyncio.run(measure())
+    assert wrapped == unwrapped
+
+
+def _grab_first_frame(session):
+    """Run a prompt headless and capture (screen height, input cursor row) of
+    the first rendered frame, exiting the app immediately after."""
+    seen = {}
+
+    def grab(app):
+        screen = app.renderer.last_rendered_screen
+        if seen or screen is None:
+            return  # only the first live frame; the done frame re-fires this
+        seen["height"] = screen.height
+        seen["row"] = screen.get_cursor_position(app.layout.current_window).y
+        app.exit(result="")
+
+    session.app.after_render += grab
+    session.prompt(repl._ruled_prompt)
+    return seen
+
+
+def test_input_is_pinned_to_bottom_when_height_is_known(make_agent):
+    # DummyOutput reports 40 rows below the cursor, so the renderer grants the
+    # app a full 40-row screen; the spacer must push the input to the bottom:
+    # spacer 0-35, rule 36, input 37, toolbar rule+info 38-39.
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    agent = make_agent()
+    with create_pipe_input() as pipe:
+        session = repl.build_session(agent, agent.console, input=pipe, output=DummyOutput())
+        seen = _grab_first_frame(session)
+    assert seen == {"height": 40, "row": 37}
+
+
+def test_spacer_collapses_when_height_unknown(make_agent):
+    # Terminals where the cursor row can't be learned (no CPR) must render
+    # exactly like before the pin: rule on row 0, input right below, no gap
+    # (and no toolbar — its height_is_known gate is a pre-existing behavior).
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    class NoCprOutput(DummyOutput):
+        def get_rows_below_cursor_position(self):
+            raise NotImplementedError
+
+    agent = make_agent()
+    with create_pipe_input() as pipe:
+        session = repl.build_session(agent, agent.console, input=pipe, output=NoCprOutput())
+        seen = _grab_first_frame(session)
+    assert seen == {"height": 2, "row": 1}

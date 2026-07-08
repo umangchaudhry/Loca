@@ -74,7 +74,9 @@ def build_session(agent, console, *, input=None, output=None):
         from prompt_toolkit.formatted_text import HTML
         from prompt_toolkit.history import InMemoryHistory
         from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout.containers import HSplit, Window
         from prompt_toolkit.layout.dimension import Dimension
+        from prompt_toolkit.layout.layout import Layout
         from prompt_toolkit.styles import Style
     except Exception:
         return None
@@ -100,6 +102,22 @@ def build_session(agent, console, *, input=None, output=None):
             rows = sum(len(line) // cols + 1 for line in lines)
             return Dimension(min=1, max=max(1, rows))
 
+        def _create_layout(self):
+            # Override of a prompt_toolkit internal. The renderer grants the
+            # app every row from the cursor to the screen bottom (see above);
+            # a flexible spacer above the stock layout soaks up that surplus,
+            # pinning the input area to the terminal's bottom rows while the
+            # transcript stays at the top — like Claude Code. Once output
+            # fills the screen the surplus is zero and the input just trails
+            # the transcript as before. preferred=0 keeps accepted ("done")
+            # frames and CPR-less terminals compact, so no gap is ever left in
+            # the transcript; the large weight outweighs the completion menu's
+            # uncapped space reservation, which would otherwise float the
+            # input to mid-screen while the menu is open.
+            layout = super()._create_layout()
+            spacer = Window(height=Dimension(preferred=0, weight=1000))
+            return Layout(HSplit([spacer, layout.container]), layout.current_window)
+
     class SlashCompleter(Completer):
         def get_completions(self, document, complete_event):
             text = document.text_before_cursor
@@ -122,9 +140,10 @@ def build_session(agent, console, *, input=None, output=None):
 
     def toolbar():
         # Rendered directly under the input line: the live bottom rule of the
-        # input area (prompt_area prints the rule above), then the mode/hints
-        # info on its own line beneath the rule. While a turn runs, the same
-        # toolbar shows a working indicator and the turn-time keys instead.
+        # input area (the rule above comes from _ruled_prompt in both the idle
+        # and turn prompts), then the mode/hints info on its own line beneath
+        # the rule. While a turn runs, the same toolbar shows a working
+        # indicator and the turn-time keys instead.
         mode = current_mode_label(agent)
         style = _MODE_STYLE.get(mode, "ansiwhite")
         if live_input_active():
@@ -222,24 +241,43 @@ def build_session(agent, console, *, input=None, output=None):
 PLACEHOLDER = "Describe a task or ask a question · / for commands · @file to attach"
 
 
-def prompt_area(session, console, default: str = "") -> str:
-    """Prompt for input between two horizontal rules, so where to type is obvious.
+def _ruled_prompt():
+    """Prompt message with the input area's top rule baked in. It must be part
+    of the prompt (not printed): the layout spacer pins the input to the bottom
+    of the screen, which a printed rule couldn't follow, and streamed output
+    during a turn would scroll one away. With the toolbar's rule below, the
+    input area reads as its own box wherever it sits."""
+    try:
+        from prompt_toolkit.application.current import get_app
 
-    While typing: a printed rule above the input line, then the mode toolbar
-    beneath rendering the rule below plus a mode/hints info line — a one-line
-    input area. An empty input shows dim placeholder text as a guide. No side
-    walls or corners — nothing to misalign on wrap or resize. The input flows
-    with the conversation (no forced pinning: an escape-pinned prompt overflowed
-    the window on big terminals) and sits at the bottom naturally once output
-    fills the screen. The toolbar vanishes when the prompt returns, so a closing
-    rule is printed (also on Ctrl-C) to keep the separation in the transcript.
+        width = get_app().output.get_size().columns
+    except Exception:
+        width = 80
+    return [
+        ("fg:ansibrightblack", "─" * width + "\n"),
+        ("bold", "› "),
+    ]
+
+
+def prompt_area(session, console, default: str = "") -> str:
+    """Prompt for input pinned to the bottom of the terminal.
+
+    A one-line input area between two horizontal rules, with a mode/hints info
+    line beneath: the top rule comes from the prompt message (_ruled_prompt),
+    the bottom rule plus info line from the toolbar. A flexible spacer inside
+    the session's layout (InputSession._create_layout) pushes the whole area to
+    the terminal's bottom rows while the transcript stays at the top — like
+    Claude Code — and collapses once output fills the screen. The accepted
+    frame keeps only rule + entered text beside the transcript, so scrollback
+    stays gap-free. An empty input shows dim placeholder text as a guide. The
+    toolbar vanishes when the prompt returns, so a closing rule is printed
+    (also on Ctrl-C) to keep the separation in the transcript.
 
     ``default`` pre-fills the input line (a draft typed while the previous turn
     was running carries over instead of being lost).
     """
     rule = "─" * console.width
     console.print()
-    console.print(rule, style="dim", markup=False, highlight=False)
     app = getattr(session, "app", None)
     if app is not None:
         app.erase_when_done = False  # keep the entered text in the transcript
@@ -249,7 +287,7 @@ def prompt_area(session, console, default: str = "") -> str:
         kwargs["key_bindings"] = loca.idle_kb  # turn prompts overwrote these
     try:
         return session.prompt(
-            [("bold", "› ")],
+            _ruled_prompt,
             prompt_continuation="  ",
             placeholder=[("class:placeholder", PLACEHOLDER)],
             **kwargs,
@@ -616,7 +654,7 @@ class _LiveTurn:
         self.session.app.erase_when_done = True  # the working prompt is transient
         try:
             self.session.prompt(
-                [("bold", "› ")],
+                _ruled_prompt,
                 prompt_continuation="  ",
                 placeholder=[("class:placeholder", TURN_PLACEHOLDER)],
                 key_bindings=loca.turn_kb,
