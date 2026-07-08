@@ -3,8 +3,10 @@
 When a model tier sets ``gguf`` (a path to a .gguf file), Loca launches a
 ``llama-server`` (llama.cpp) subprocess for that tier, waits for it to finish
 loading, and points the tier's client at it — so you can run Loca straight off
-local model files with no separate server to start. Servers are launched lazily
-(only when a tier is first used) and stopped on exit.
+local model files with no separate server to start. Servers are started at
+session startup for the tiers that fit in memory together (the model loads in
+the background while the user types); any remaining tier starts lazily on
+first use. All are stopped on exit.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import socket
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
@@ -36,6 +38,9 @@ class _Server:
     proc: subprocess.Popen
     base_url: str
     port: int
+    # Set once the health check passes (the model finished loading). A spawned-
+    # but-not-ready server is one still loading its model in the background.
+    ready: threading.Event = field(default_factory=threading.Event)
 
 
 class LlamaServerManager:
@@ -76,19 +81,21 @@ class LlamaServerManager:
         cmd += list(self.config.llama_server_args) + list(spec.server_args or [])
         return cmd
 
-    def ensure(self, tier: str, spec: ModelSpec) -> str:
-        """Start (once) the llama-server for this tier and return its base_url."""
+    def start(self, tier: str, spec: ModelSpec) -> _Server:
+        """Spawn (once) the llama-server for this tier WITHOUT waiting for the
+        model to load — loading proceeds in the background. Used at startup so
+        the model is (mostly) loaded by the time the first message arrives."""
         with self._lock:
             if tier in self._servers:
-                return self._servers[tier].base_url
+                return self._servers[tier]
 
             gguf = Path(spec.gguf).expanduser()
             if not gguf.is_file():
                 raise RuntimeError(f"gguf for tier '{tier}' not found: {gguf}")
             port = spec.port or _free_port()
             cmd = self.build_command(spec, port)
-            # Quiet by design: the model load happens while the "✻ Thinking…" spinner
-            # is up, so we don't print startup/ready noise here.
+            # Quiet by design: startup noise would fight the banner, and any
+            # remaining wait happens while the "✻ Thinking…" spinner is up.
             try:
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except FileNotFoundError:
@@ -97,36 +104,56 @@ class LlamaServerManager:
                     "to download it (no Homebrew needed), or `brew install llama.cpp`, or "
                     "set llama_server_bin in loca.toml."
                 )
-            base_url = f"http://127.0.0.1:{port}/v1"
-            self._wait_ready(port, proc, tier)
-            self._servers[tier] = _Server(proc=proc, base_url=base_url, port=port)
-            return base_url
+            server = _Server(proc=proc, base_url=f"http://127.0.0.1:{port}/v1", port=port)
+            self._servers[tier] = server
+            return server
 
-    def _wait_ready(self, port: int, proc: subprocess.Popen, tier: str) -> None:
+    def ensure(self, tier: str, spec: ModelSpec) -> str:
+        """Start the server for this tier if needed, wait until its model is
+        loaded, and return its base_url."""
+        server = self.start(tier, spec)
+        self._wait_ready(server, tier)
+        return server.base_url
+
+    def _wait_ready(self, server: _Server, tier: str) -> None:
+        if server.ready.is_set():
+            return
         deadline = time.time() + self.config.llama_server_timeout
-        url = f"http://127.0.0.1:{port}/health"
+        url = f"http://127.0.0.1:{server.port}/health"
         while time.time() < deadline:
-            if proc.poll() is not None:
+            if server.proc.poll() is not None:
+                self._drop(tier, server)  # so the next attempt respawns
                 raise RuntimeError(
-                    f"llama-server for '{tier}' exited (code {proc.returncode}) before "
+                    f"llama-server for '{tier}' exited (code {server.proc.returncode}) before "
                     "becoming ready. Check the binary, the gguf, and the args."
                 )
             try:
                 if httpx.get(url, timeout=2).status_code == 200:
+                    server.ready.set()
                     return
             except Exception:
                 pass
             time.sleep(0.5)
-        proc.terminate()
+        self._drop(tier, server)
+        server.proc.terminate()
         raise TimeoutError(
             f"llama-server for '{tier}' did not become ready within "
             f"{self.config.llama_server_timeout}s."
         )
 
+    def _drop(self, tier: str, server: _Server) -> None:
+        """Forget a failed server so a later request can respawn it."""
+        with self._lock:
+            if self._servers.get(tier) is server:
+                del self._servers[tier]
+
     def describe(self) -> str:
         if not self._servers:
             return "(no managed llama-servers running)"
-        return "\n".join(f"- {t}: {s.base_url}" for t, s in self._servers.items())
+        return "\n".join(
+            f"- {t}: {s.base_url}" + ("" if s.ready.is_set() else " (still loading)")
+            for t, s in self._servers.items()
+        )
 
     def stop(self, tier: str) -> None:
         """Stop the managed server for one tier (e.g. when switching its model)."""

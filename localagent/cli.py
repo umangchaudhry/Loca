@@ -100,7 +100,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _banner_model_line(agent: Agent) -> tuple[str, bool]:
+def _banner_model_line(agent: Agent, preloaded: tuple[str, ...] | list[str] = ()) -> tuple[str, bool]:
     """The banner's model line and whether setup is still needed.
 
     Lists EVERY configured tier (default first), not just the default one — a
@@ -108,7 +108,9 @@ def _banner_model_line(agent: Agent) -> tuple[str, bool]:
     for routing, low-effort turns, and compaction summaries), and the banner
     should say so. Only the default tier is resolved against a server (fail
     fast without blocking startup on secondary endpoints); other tiers show
-    their configured gguf/model names.
+    their configured gguf/model names. ``preloaded`` names the tiers whose
+    llama-servers were already started at startup (loading in the background),
+    so the note can say what's loading now vs. on first use.
     """
     default_tier = agent.models.default_tier()
     default_spec = agent.models.spec(default_tier)
@@ -125,7 +127,10 @@ def _banner_model_line(agent: Agent) -> tuple[str, bool]:
 
     tiers = [default_tier] + [t for t in agent.models.tiers() if t != default_tier]
     if len(tiers) == 1:
-        note = " [dim](llama.cpp · loads on first message)[/dim]" if default_spec.gguf else ""
+        note = ""
+        if default_spec.gguf:
+            status = "loading now" if default_tier in preloaded else "loads on first message"
+            note = f" [dim](llama.cpp · {status})[/dim]"
         return f"Model: [cyan]{default_name}[/cyan]{note}", False
 
     pieces = []
@@ -138,8 +143,16 @@ def _banner_model_line(agent: Agent) -> tuple[str, bool]:
         tag = f"{tier} · default" if tier == default_tier else tier
         pieces.append(f"[cyan]{name}[/cyan] [dim]({tag})[/dim]")
     note = ""
-    if any(agent.models.spec(t).gguf for t in tiers):
-        note = " [dim]— llama.cpp · loads on first use[/dim]"
+    gguf_tiers = [t for t in tiers if agent.models.spec(t).gguf]
+    if gguf_tiers:
+        pre = [t for t in gguf_tiers if t in preloaded]
+        lazy = [t for t in gguf_tiers if t not in preloaded]
+        bits = []
+        if pre:
+            bits.append(f"{', '.join(pre)} loading now")
+        if lazy:
+            bits.append(f"{', '.join(lazy)} loads on first use")
+        note = " [dim]— llama.cpp · " + " · ".join(bits) + "[/dim]"
     return "Models: " + " + ".join(pieces) + note, False
 
 
@@ -274,7 +287,7 @@ def _slash(agent: Agent, line: str) -> bool:
                 agent.use_local_model(lm, tier)
                 console.print(
                     f"Tier [cyan]{tier}[/cyan] → local model [green]{lm.name}[/green] "
-                    f"({lm.size_gb:.1f} GB). Loads on your next message."
+                    f"({lm.size_gb:.1f} GB). Loading now, in the background."
                 )
             else:
                 agent.models.spec(tier).model = arg
@@ -335,7 +348,8 @@ def _slash(agent: Agent, line: str) -> bool:
 
         if setup.run_init(console, agent.config.models_dir):
             agent.reload_models()
-            console.print(f"[dim]Loaded — default tier: {agent.models.default_tier()}.[/dim]")
+            note = " (loading in the background)" if agent.preload_local_models() else ""
+            console.print(f"[dim]Default tier: {agent.models.default_tier()}{note}.[/dim]")
     elif cmd == "/clear":
         agent.clear()
         console.print("[dim]Conversation cleared.[/dim]")
@@ -495,14 +509,18 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     # Resolve the default tier's model now so we fail fast with a friendly message.
-    # For a managed local gguf, defer starting llama-server until the first message
-    # (keeps startup instant); just sanity-check the file is present.
     setup_hint = (
         "No models yet — run [cyan]/init[/cyan] (or [cyan]loca --init[/cyan]) to set up for "
         "your machine, [cyan]loca --pull <name>[/cyan], or drop a .gguf in "
         f"{resolve_models_dir(config.models_dir)}."
     )
-    model_line, needs_setup = _banner_model_line(agent)
+    # Start the managed llama-server(s) now, at startup, instead of on first use:
+    # spawning is non-blocking, so the REPL appears immediately while the model
+    # loads in the background (which tiers preload is memory-aware — see
+    # Agent.preload_local_models). Non-interactive runs skip this: run_turn
+    # starts and waits for exactly what it needs anyway.
+    preloaded = agent.preload_local_models() if not args.prompt else []
+    model_line, needs_setup = _banner_model_line(agent, preloaded)
 
     if needs_setup and args.prompt:  # non-interactive can't recover from an empty state
         console.print(f"[red]{setup_hint}[/red]")

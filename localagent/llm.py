@@ -313,7 +313,8 @@ class ModelRegistry:
             c = self.config
             base_url = s.base_url or c.base_url
             if s.gguf and self.server_manager is not None:
-                base_url = self.server_manager.ensure(tier, s)  # spawns + waits, lazily
+                # Spawns if not already preloaded at startup; waits for the load.
+                base_url = self.server_manager.ensure(tier, s)
             temperature, sampling = self._sampling_for(s)
             self._clients[tier] = LLMClient(
                 base_url=base_url,

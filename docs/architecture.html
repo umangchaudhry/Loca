@@ -449,7 +449,7 @@
           <div class="node"><div class="nt">Config + discovery</div><div class="nf">config.py</div><div class="nd">Layered config; auto-builds model tiers from the GGUFs it finds — no setup required.</div></div>
           <div class="node"><div class="nt">ModelRegistry + LLMClient</div><div class="nf">llm.py · localmodels.py</div><div class="nd">Maps tiers to clients; streaming, per-family sampling, and reasoning controls.</div></div>
           <div class="node"><div class="nt">Hardware sizing</div><div class="nf">hardware.py</div><div class="nd">Reads RAM and auto-sizes the context window to fit — q8 KV cache + flash attention reach 128k.</div></div>
-          <div class="node"><div class="nt">llama-server manager</div><div class="nf">servers.py → llama.cpp</div><div class="nd">Launches and supervises one llama-server per tier (lazily), offloading all layers to the GPU.</div></div>
+          <div class="node"><div class="nt">llama-server manager</div><div class="nf">servers.py → llama.cpp</div><div class="nd">Launches and supervises one llama-server per tier (preloaded at startup when it fits memory, else on first use), offloading all layers to the GPU.</div></div>
         </div>
       </div>
     </div>
@@ -492,7 +492,7 @@
       <div class="fstep"><div class="fn">drop in</div><div class="ft">~/.loca/models</div><div class="fd">Any <code style="font-family:var(--mono)">.gguf</code> you put here is discovered (shards grouped).</div></div>
       <div class="fstep"><div class="fn">build tiers</div><div class="ft">small / large</div><div class="fd">1 model → one default tier; 2+ → a fast small and a powerful large.</div></div>
       <div class="fstep"><div class="fn">size to RAM</div><div class="ft">auto_ctx</div><div class="fd">Context window fit to memory; q8 KV + flash attn unlock up to 128k.</div></div>
-      <div class="fstep"><div class="fn">serve</div><div class="ft">llama-server</div><div class="fd">Spawned lazily per tier, supervised, killed on exit.</div></div>
+      <div class="fstep"><div class="fn">serve</div><div class="ft">llama-server</div><div class="fd">Spawned at startup (background load) when it fits memory, else on first use; supervised, killed on exit.</div></div>
       <div class="fstep"><div class="fn">talk</div><div class="ft">OpenAI API</div><div class="fd">Streaming chat + tool calls over <code style="font-family:var(--mono)">127.0.0.1</code>.</div></div>
     </div>
   </div>
