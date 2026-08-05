@@ -41,6 +41,12 @@ DEFAULT_ALLOWLIST = [
     "uv", "cargo", "go", "ruff", "pytest", "make",
 ]
 
+# Held back per tier when two local models can load together: enough for the other
+# tier's own minimum KV cache and scratch, on top of its weights. Co-residency is only
+# worth taking while both tiers keep at least _CO_RESIDENT_MIN_CTX tokens.
+_CO_RESIDENT_CACHE_RESERVE = 2 * 1024**3
+_CO_RESIDENT_MIN_CTX = 32768
+
 VALID_MODES = ("ask", "allowlist", "auto")
 VALID_ROUTING = ("manual", "auto")
 VALID_EFFORT = ("low", "medium", "high", "max")
@@ -379,7 +385,7 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
     return Config(**filtered).normalized()
 
 
-def _spec_from_local(lm, kv_cache_type: str = "q8_0") -> ModelSpec:
+def _spec_from_local(lm, kv_cache_type: str = "q8_0", reserve_bytes: int = 0) -> ModelSpec:
     """Build a managed-llama-server ModelSpec from a discovered local model, with a
     context window auto-sized to fit this machine's memory. The KV-cache type matters:
     a quantized cache (the default) costs less memory per token, so more context fits.
@@ -391,7 +397,8 @@ def _spec_from_local(lm, kv_cache_type: str = "q8_0") -> ModelSpec:
     prof = lm.profile()
     return ModelSpec(
         gguf=str(lm.path),
-        ctx=auto_ctx(lm.size, bytes_per_token=bpt, native_max=native),
+        ctx=auto_ctx(lm.size, bytes_per_token=bpt, native_max=native,
+                     reserve_bytes=reserve_bytes),
         description=f"local GGUF · {lm.path.name} (~{lm.size_gb:.0f} GB)",
         temperature=prof.get("temperature"),
         top_p=prof.get("top_p"),
@@ -415,7 +422,27 @@ def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[s
         return {}
     if len(found) == 1:
         return {"default": _spec_from_local(found[0], kv_cache_type)}
+    small, large = found[0], found[-1]
+    # Prefer sizing both tiers so they can be resident TOGETHER: the small tier serves
+    # auto-routing, low-effort turns and compaction summaries, and a tier sized as if
+    # it owned the machine forces the other to be evicted every time it is needed.
+    # But co-residency is not always possible — two big models on a 48GB Mac exceed
+    # the GPU budget on weights alone — and paying for it with an 8k window would be a
+    # much worse trade. So take it only when both tiers keep a usable context.
+    joint = {
+        "small": _spec_from_local(
+            small, kv_cache_type, reserve_bytes=large.size + _CO_RESIDENT_CACHE_RESERVE
+        ),
+        "large": _spec_from_local(
+            large, kv_cache_type, reserve_bytes=small.size + _CO_RESIDENT_CACHE_RESERVE
+        ),
+    }
+    if all(spec.ctx >= _CO_RESIDENT_MIN_CTX for spec in joint.values()):
+        return joint
+    # Solo sizing: each tier gets the machine's full budget, and the memory arbiter
+    # (servers.start) evicts an idle tier or shrinks the incoming one when both are
+    # actually wanted at once.
     return {
-        "small": _spec_from_local(found[0], kv_cache_type),
-        "large": _spec_from_local(found[-1], kv_cache_type),
+        "small": _spec_from_local(small, kv_cache_type),
+        "large": _spec_from_local(large, kv_cache_type),
     }

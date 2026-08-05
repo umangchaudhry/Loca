@@ -588,6 +588,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.prompt:
             agent.run_turn(args.prompt)
+            # Snapshot the one-shot turn too, so `loca --continue` can pick up an
+            # investigation that started as `loca -p "..."`.
+            sessions.autosave(agent)
             return 0
 
         console.print(

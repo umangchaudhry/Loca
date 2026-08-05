@@ -207,12 +207,14 @@ class LlamaServerManager:
             except Exception:
                 pass
 
-    def _evict_locked(self, tier: str, s: _Server) -> None:
+    def _evict_locked(self, tier: str, s: _Server, reason: str = "idle") -> None:
+        """Unload a resident model to free memory. It reloads on its next use."""
         self._servers.pop(tier, None)
         self._remove_run_file(s.port)
         self._stop_server(s)
         self.console.print(
-            f"[dim](stopped idle model server '{tier}' to free memory)[/dim]"
+            f"[dim](unloaded the '{tier}' model to free memory — {reason}; "
+            "it reloads when next used)[/dim]"
         )
 
     def _admit_locked(self, tier: str, spec: ModelSpec) -> tuple[ModelSpec, int]:
@@ -246,20 +248,37 @@ class LlamaServerManager:
             key=lambda item: item[1].last_used,
         )
         for t, s in victims:
-            self._evict_locked(t, s)
+            self._evict_locked(t, s, reason=f"unused for over {self.idle_evict_seconds:.0f}s")
             if fits():
                 return spec, cost
 
         if tier == default:
             return spec, cost  # always-load bypass for the default tier
 
+        # (a2) Still short: evict a non-default tier even if it was used recently.
+        # Two large models often cannot co-reside at all on a memory-bound Mac, and a
+        # reload (~15s) is a far better answer than failing the turn the user asked for.
+        for t, s in sorted(
+            (
+                (t, s)
+                for t, s in self._servers.items()
+                if t not in (tier, default) and s.alive()
+            ),
+            key=lambda item: item[1].last_used,
+        ):
+            self._evict_locked(t, s, reason=f"'{tier}' is needed and they do not co-fit")
+            if fits():
+                return spec, cost
+
         # (b) Shrink the incoming context to what actually fits.
+        if fits():
+            return spec, cost
         gguf = Path(spec.gguf).expanduser()
         bpt, _native = hardware.model_kv_profile(gguf, self._effective_cache_type())
         base_cost = self._cost_of(spec, 0) - _DEFAULT_CTX * bpt  # weights + buffers
         headroom = budget - self._used_bytes_locked(tier) - base_cost
         fit_ctx = (int(headroom // bpt) // _CTX_STEP) * _CTX_STEP if headroom > 0 else 0
-        if fit_ctx >= _MIN_CTX and fit_ctx < ctx:
+        if _MIN_CTX <= fit_ctx < ctx:
             self.console.print(
                 f"[yellow]Model server '{tier}' starts with a reduced context "
                 f"({fit_ctx:,} instead of {ctx:,} tokens) so it fits beside the "
@@ -268,7 +287,24 @@ class LlamaServerManager:
             shrunk = replace(spec, ctx=fit_ctx)
             return shrunk, self._cost_of(shrunk, fit_ctx)
 
-        # (c) Refuse, naming what is in the way and by how much.
+        # (c) Last resort: make room by evicting the DEFAULT tier. It is the only
+        # thing left, and it reloads on its next use — where refusing would leave the
+        # requested tier permanently unreachable on this machine.
+        for t, s in list(self._servers.items()):
+            if t == tier or not s.alive():
+                continue
+            self._evict_locked(
+                t, s, reason=f"'{tier}' was requested and nothing else can be freed"
+            )
+            if fits():
+                return spec, cost
+            headroom = budget - self._used_bytes_locked(tier) - base_cost
+            fit_ctx = (int(headroom // bpt) // _CTX_STEP) * _CTX_STEP if headroom > 0 else 0
+            if fit_ctx >= _MIN_CTX:
+                shrunk = replace(spec, ctx=min(ctx, fit_ctx))
+                return shrunk, self._cost_of(shrunk, shrunk.ctx)
+
+        # (d) Refuse, naming what is in the way and by how much.
         resident = ", ".join(
             f"'{t}' (~{s.est_bytes / _GB:.1f} GB)"
             for t, s in self._servers.items()

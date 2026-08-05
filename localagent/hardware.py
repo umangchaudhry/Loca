@@ -126,6 +126,7 @@ def auto_ctx(
     total_ram: int | None = None,
     native_max: int = _NATIVE_MAX,
     bytes_per_token: int = _KV_PER_TOKEN,
+    reserve_bytes: int = 0,
 ) -> int:
     """A safe llama-server context size (tokens) for this model on this machine.
 
@@ -133,9 +134,14 @@ def auto_ctx(
     by the per-token KV cost; clamped to [8k, native_max] and rounded to 4k. Pass a
     lower ``bytes_per_token`` (see :func:`kv_bytes_per_token`) when the KV cache is
     quantized — that's what unlocks 128k on a big model on a memory-bound machine.
+
+    ``reserve_bytes`` holds memory back for models that must be able to load
+    ALONGSIDE this one. Sizing every tier as if it owned the machine means the first
+    one to load takes the whole budget, and the second can then only arrive by
+    evicting it — so a two-tier setup thrashes on exactly the routing it exists for.
     """
     total = total_ram if total_ram is not None else total_ram_bytes()
-    headroom = _GPU_FRACTION * total - model_bytes - _COMPUTE_BUFFERS
+    headroom = _GPU_FRACTION * total - model_bytes - _COMPUTE_BUFFERS - max(0, reserve_bytes)
     if headroom < _MIN_CTX * bytes_per_token:
         return _MIN_CTX
     ctx = (int(headroom / bytes_per_token) // 4096) * 4096

@@ -246,18 +246,39 @@ def test_arbiter_evicts_idle_non_default_tier_lru(tmp_path, monkeypatch):
     assert "vision" in mgr._servers
 
 
-def test_arbiter_does_not_evict_a_busy_tier(tmp_path, monkeypatch):
+def test_arbiter_prefers_an_idle_victim_over_a_recently_used_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    _fixed_budget(monkeypatch, 9 * _GB)  # room for two of these servers, not three
+    mgr = _mgr(Config(default_tier="large"), tmp_path)
+    mgr.idle_evict_seconds = 60
+
+    mgr.ensure("small", _spec(tmp_path, "small.gguf", ctx=8192))
+    mgr.ensure("vision", _spec(tmp_path, "vl.gguf", ctx=8192))
+    mgr._servers["small"].last_used = time.monotonic() - 600  # idle
+    mgr.mark_used("vision")  # just used
+
+    mgr.start("other", _spec(tmp_path, "other.gguf", ctx=8192))
+
+    assert "small" not in mgr._servers  # the idle one goes first
+    assert "vision" in mgr._servers
+
+
+def test_arbiter_evicts_a_recently_used_tier_rather_than_failing_the_turn(tmp_path, monkeypatch):
+    """Two large models often cannot co-reside at all on a memory-bound Mac. Refusing
+    would make the requested tier permanently unreachable; a reload costs ~15s."""
     monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
     _health_ok(monkeypatch)
     _fixed_budget(monkeypatch, 4 * _GB)
     mgr = _mgr(Config(default_tier="large"), tmp_path)
 
     mgr.ensure("small", _spec(tmp_path, "small.gguf", ctx=8192))
-    mgr.mark_used("small")  # in active use: not an eviction candidate
+    mgr.mark_used("small")  # used seconds ago
 
-    with pytest.raises(RuntimeError, match="small"):
-        mgr.start("vision", _spec(tmp_path, "vl.gguf", ctx=65536))
-    assert "small" in mgr._servers
+    mgr.start("vision", _spec(tmp_path, "vl.gguf", ctx=8192))
+
+    assert "small" not in mgr._servers
+    assert "vision" in mgr._servers
 
 
 def test_arbiter_shrinks_incoming_ctx_to_fit(tmp_path, monkeypatch):
@@ -284,15 +305,15 @@ def test_arbiter_shrinks_incoming_ctx_to_fit(tmp_path, monkeypatch):
     assert incoming.ctx == 65536  # the registry's spec was NOT mutated
 
 
-def test_arbiter_refuses_below_minimum_ctx(tmp_path, monkeypatch):
+def test_arbiter_refuses_when_nothing_can_be_freed(tmp_path, monkeypatch):
+    """With nothing left to evict and not even the minimum context fitting, the only
+    honest answer is an error that names the shortfall and the fix."""
     monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
     _health_ok(monkeypatch)
-    _fixed_budget(monkeypatch, 7 * _GB)  # resident 3.8GB + buffers leave < 8k ctx
+    _fixed_budget(monkeypatch, 2 * _GB)  # smaller than the model's weights alone
     mgr = _mgr(Config(default_tier="large"), tmp_path)
 
-    mgr.ensure("large", _spec(tmp_path, "big.gguf", ctx=8192))
-
-    with pytest.raises(RuntimeError, match="large") as exc:
+    with pytest.raises(RuntimeError, match="small") as exc:
         mgr.start("small", _spec(tmp_path, "small.gguf", ctx=65536))
     assert "GB" in str(exc.value)  # names the shortfall
     assert "ctx" in str(exc.value)  # and the fix
