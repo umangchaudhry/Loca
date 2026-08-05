@@ -679,7 +679,7 @@ class Agent:
         self.skills = SkillManager(_layers(config.skills_dir, "skills", "skills", claude_sub="skills"))
         self.commands = CommandManager(_layers(config.commands_dir, "commands", claude_sub="commands"))
         self.agentdefs = AgentDefManager(_layers(config.agents_dir, "agents", "agents"))
-        self.hooks = HookManager(config.hooks, self.console, self.workspace)
+        self.hooks = HookManager(config.hooks, self.console, self.workspace, timeout=config.hook_timeout)
         self.background = BackgroundManager(self.workspace)
 
         self.permissions = PermissionManager(config, self.console, self.workspace)
@@ -1036,7 +1036,9 @@ class Agent:
             if self.config.routing_mode == "auto" and len(self.models.tiers()) > 1:
                 self.console.print(f"[dim](routing → {tier})[/dim]")
         result = self.main.run(user_input)
-        self.hooks.run("Stop", payload={"final": result[:2000]})
+        stop = self.hooks.run("Stop", payload={"final": result[:2000]})
+        if stop.output:
+            self.console.print(f"[dim][Stop hook] {safe(stop.output)}[/dim]")
         return result
 
     def run_skill(self, name: str, arg: str) -> str:

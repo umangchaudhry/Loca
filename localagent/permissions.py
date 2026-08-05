@@ -67,9 +67,30 @@ _ALIASES = {
 
 class PermissionRules:
     def __init__(self, allow: list[str], deny: list[str], ask: list[str]):
-        self._allow = [r for r in (self._parse(x) for x in allow) if r]
-        self._deny = [r for r in (self._parse(x) for x in deny) if r]
-        self._ask = [r for r in (self._parse(x) for x in ask) if r]
+        self.invalid: list[str] = []
+        self._allow = self._parse_all(allow)
+        self._deny = self._parse_all(deny)
+        self._ask = self._parse_all(ask)
+
+    def _parse_all(self, rules: list[str]) -> list[tuple[str, str | None]]:
+        parsed = []
+        for raw in rules:
+            rule = self._parse(raw)
+            if rule is None:
+                # A rule that doesn't parse used to vanish silently, so a user could
+                # believe they had denied something they hadn't.
+                self.invalid.append(raw)
+            else:
+                parsed.append(rule)
+        return parsed
+
+    def add(self, bucket: str, rule: str) -> bool:
+        """Add a rule at runtime (the "always allow" answer). True if it parsed."""
+        parsed = self._parse(rule)
+        if parsed is None:
+            return False
+        {"allow": self._allow, "deny": self._deny, "ask": self._ask}[bucket].append(parsed)
+        return True
 
     @staticmethod
     def _parse(rule: str) -> tuple[str, str | None] | None:
@@ -99,13 +120,20 @@ class PermissionManager:
         self.config = config
         self.console = console
         self.workspace = (workspace or Path(config.workspace)).expanduser().resolve()
-        self._session_allow: set[str] = set()
         # Directories the user approved reading outside the workspace, so one
         # approval covers the files next to it instead of prompting per file.
         self._session_read_ok: set[str] = set()
         self.plan_mode: bool = config.plan_mode
         self.io_lock: threading.RLock = threading.RLock()
-        self.rules = PermissionRules(config.allow_rules, config.deny_rules, config.ask_rules)
+        # Config rules plus the ones the user persisted by answering "always" before.
+        from .settings import load_permission_rules
+
+        saved = load_permission_rules(self.workspace)
+        self.rules = PermissionRules(
+            list(config.allow_rules) + saved.get("allow", []),
+            list(config.deny_rules) + saved.get("deny", []),
+            list(config.ask_rules) + saved.get("ask", []),
+        )
 
     @property
     def mode(self) -> str:
@@ -161,7 +189,7 @@ class PermissionManager:
         binary = self._binary_of(command)
         if binary is None:
             return False
-        return binary in set(self.config.allowlist) or binary in self._session_allow
+        return binary in set(self.config.allowlist)
 
     def _within_workspace(self, path: Path) -> bool:
         try:
@@ -203,8 +231,10 @@ class PermissionManager:
         outside = self.config.restrict_to_workspace and not self._within_workspace(path)
         if force_ask or outside or decision == "ask" or self.mode == "ask":
             note = "  [bold red](outside workspace)[/bold red]" if outside else ""
-            ok = self._prompt(f"Allow file change?\n  [bold]{escape(action)}[/bold]{note}")
-            return ok, (None if ok else "Denied by user.")
+            return self._decide(
+                f"Allow file change?\n  [bold]{escape(action)}[/bold]{note}",
+                rule=_path_rule(tool_name, path),
+            )
         return True, None  # allowlist / auto, inside workspace, no ask rule
 
     def gate_move(self, src: Path, dst: Path, action: str) -> tuple[bool, str | None]:
@@ -225,8 +255,10 @@ class PermissionManager:
         asks = any(self.rules.evaluate("move_path", str(p)) == "ask" for p in (src, dst))
         if outside or asks or self.mode == "ask":
             note = "  [bold red](outside workspace)[/bold red]" if outside else ""
-            ok = self._prompt(f"Allow file change?\n  [bold]{escape(action)}[/bold]{note}")
-            return ok, (None if ok else "Denied by user.")
+            return self._decide(
+                f"Allow file change?\n  [bold]{escape(action)}[/bold]{note}",
+                rule=_path_rule("move_path", dst),
+            )
         return True, None
 
     def gate_read(self, tool_name: str, path: Path) -> tuple[bool, str | None]:
@@ -273,44 +305,103 @@ class PermissionManager:
         if read_only and decision != "ask":
             return True, None
         if decision == "ask" or self.mode in ("ask", "allowlist"):
-            ok = self._prompt(
-                f"Run tool?\n  [bold]{escape(tool_name)}[/bold]\n  {escape(target[:300])}"
+            return self._decide(
+                f"Run tool?\n  [bold]{escape(tool_name)}[/bold]\n  {escape(target[:300])}",
+                rule=tool_name,
             )
-            return ok, (None if ok else "Denied by user.")
         return True, None  # auto
 
     def _ask_shell(self, command: str) -> tuple[bool, str | None]:
-        ok = self._prompt(f"Run shell command?\n  [bold]{escape(command)}[/bold]", command)
-        return ok, (None if ok else "Denied by user.")
+        return self._decide(
+            f"Run shell command?\n  [bold]{escape(command)}[/bold]",
+            rule=_shell_rule(self._tokens(command)),
+        )
 
     # -- prompt ----------------------------------------------------------
-    def _prompt(self, message: str, command: str | None = None) -> bool:
-        # No TTY (e.g. `loca -p "…"` piped): can't ask, so deny safely instead of
-        # blocking on stdin. Use --mode allowlist/auto for non-interactive runs.
+    def _decide(self, message: str, rule: str | None = None) -> tuple[bool, str | None]:
+        """Ask the user, and act on the answer: allow once, allow always (session /
+        project / global), deny, or deny with an instruction for the model.
+
+        Returning the user's own words on a denial matters more than it looks: tools
+        pass the reason straight back to the model, so "no — use the makefile instead"
+        redirects it, where a bare "Denied by user." just invites the same attempt."""
         if not sys.stdin.isatty():
             self.console.print(
                 f"[yellow]{message}[/yellow]\n"
                 "[red]Auto-denied: no interactive terminal. Re-run with "
                 "--mode allowlist or --mode auto to permit actions non-interactively.[/red]"
             )
-            return False
+            return False, "Denied: no interactive terminal to approve this."
         from . import repl  # local import avoids a load-time cycle
+
+        options = ["Yes — allow once", "No"]
+        if rule:
+            options.insert(1, f"Yes, and always allow  {rule}")
+        options.append("No — and tell Loca what to do instead")
 
         # suspend_interrupt() restores normal terminal input so this prompt can be
         # answered (the Esc-interrupt listener otherwise owns stdin during a turn).
         with repl.suspend_interrupt(), self.io_lock:
             self.console.print(f"\n[yellow]{message}[/yellow]")
-            choices = ["y", "n"]
-            if command is not None:
-                choices.append("a")  # always-allow this binary for the session
-                # \[ stops Rich from eating the mnemonic brackets as markup tags.
-                hint = r"\[y]es / \[n]o / \[a]lways allow this command"
-            else:
-                hint = r"\[y]es / \[n]o"
-            answer = Prompt.ask(f"  {hint}", choices=choices, default="n").lower()
-            if answer == "a" and command is not None:
-                binary = self._binary_of(command)
-                if binary:
-                    self._session_allow.add(binary)
-                return True
-            return answer == "y"
+            choice = repl.select(self.console, "  Allow?", options)
+            if choice is None:
+                return False, "Denied by user."
+            answer = options[choice]
+            if answer.startswith("Yes, and always"):
+                self._remember(rule)
+                return True, None
+            if answer.startswith("Yes"):
+                return True, None
+            if answer.startswith("No —"):
+                feedback = Prompt.ask("  What should it do instead?").strip()
+                if feedback:
+                    return False, f"Denied by the user, who said: {feedback}"
+            return False, "Denied by user."
+
+    def _remember(self, rule: str) -> None:
+        """Persist an "always allow" at the scope the user picks."""
+        from . import repl
+        from .settings import append_rule
+
+        scopes = [
+            "This session only",
+            "This project (.loca/settings.toml)",
+            "Everywhere (~/.loca/settings.toml)",
+        ]
+        choice = repl.select(self.console, "  Remember for…", scopes)
+        self.rules.add("allow", rule)  # effective immediately either way
+        if choice in (1, 2):
+            scope = "project" if choice == 1 else "global"
+            try:
+                path = append_rule("allow", rule, scope=scope, workspace=self.workspace)
+                self.console.print(f"[dim](saved to {path})[/dim]")
+            except Exception as exc:
+                self.console.print(f"[yellow](could not save the rule: {escape(str(exc))})[/yellow]")
+
+    def _prompt(self, message: str, command: str | None = None) -> bool:
+        """Boolean form of :meth:`_decide`, for callers that only need yes/no."""
+        ok, _ = self._decide(message, rule=_shell_rule(self._tokens(command or "")) if command else None)
+        return ok
+
+
+def _shell_rule(tokens: list[str] | None) -> str | None:
+    """The rule an "always allow this command" answer should write.
+
+    Scoped to the subcommand where there is one — approving `git status` must not
+    also approve `git push`, which is exactly the mistake a bare binary rule makes.
+    """
+    if not tokens:
+        return None
+    binary = tokens[0]
+    if len(tokens) >= 2 and not tokens[1].startswith("-"):
+        return f"run_shell({binary} {tokens[1]}*)"
+    return f"run_shell({binary}*)"
+
+
+def _path_rule(tool_name: str, path: Path) -> str:
+    """Approving one file approves its directory, not the whole filesystem."""
+    try:
+        parent = path.expanduser().resolve().parent
+    except OSError:
+        parent = path.parent
+    return f"{tool_name}({parent}/*)"

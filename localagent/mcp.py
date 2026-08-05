@@ -42,6 +42,9 @@ class MCPClient:
         self.env = env or {}
         self.timeout = timeout
         self.proc: subprocess.Popen | None = None
+        # Set once the server is known to be gone, so later calls fail fast with a
+        # useful message instead of blocking for `timeout` seconds each.
+        self.dead = False
         self.tools: list[dict[str, Any]] = []
         self.resources: list[dict[str, Any]] = []
         self.prompts: list[dict[str, Any]] = []
@@ -61,11 +64,17 @@ class MCPClient:
             env=full_env,
         )
         threading.Thread(target=self._read_loop, daemon=True).start()
-        self._send("initialize", {
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "loca", "version": "0.1"},
-        })
+        try:
+            self._send("initialize", {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "loca", "version": "0.1"},
+            })
+        except Exception:
+            # A server that starts but fails the handshake used to leak its process
+            # for the rest of the session (nothing referenced it to stop it).
+            self.stop()
+            raise
         self._send("notifications/initialized", {}, notify=True)
         result = self._send("tools/list", {})
         self.tools = (result or {}).get("tools", [])
@@ -122,6 +131,20 @@ class MCPClient:
     def _send(self, method: str, params: dict | None = None, notify: bool = False) -> Any:
         if self.proc is None or self.proc.stdin is None:
             raise RuntimeError("MCP server not started")
+        # Once the server is gone, stop paying its timeout on every later call: an
+        # exited server used to cost the model 30s per tool call for the rest of the
+        # session, silently, forever.
+        if self.dead:
+            raise RuntimeError(
+                f"MCP server '{self.name}' is not running (it exited earlier this "
+                "session). Restart Loca to reconnect it."
+            )
+        if self.proc.poll() is not None:
+            self.dead = True
+            raise RuntimeError(
+                f"MCP server '{self.name}' exited (code {self.proc.returncode}). "
+                "Its tools are unavailable for the rest of this session."
+            )
         msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             msg["params"] = params
@@ -138,6 +161,8 @@ class MCPClient:
             return None
         if not event.wait(self.timeout):
             self._pending.pop(mid, None)
+            if self.proc.poll() is not None:
+                self.dead = True
             raise TimeoutError(f"MCP '{self.name}' {method} timed out")
         resp = box["resp"]
         self._pending.pop(mid, None)
@@ -203,7 +228,7 @@ class MCPManager:
                 continue
             self.clients.append(client)
             for tdef in client.tools:
-                tools.append(self._make_tool(name, client, tdef))
+                tools.append(self._make_tool(name, client, tdef, spec))
             for res in client.resources:
                 if res.get("uri"):
                     self._resources.setdefault(res["uri"], client)
@@ -266,13 +291,33 @@ class MCPManager:
         client, _ = entry
         return client.get_prompt(name, arguments)
 
-    def _make_tool(self, server: str, client: MCPClient, tdef: dict) -> Tool:
+    def _make_tool(self, server: str, client: MCPClient, tdef: dict, spec: dict | None = None) -> Tool:
         tool_name = tdef["name"]
         full = f"mcp__{_safe(server)}__{_safe(tool_name)}"
         schema = tdef.get("inputSchema") or {"type": "object", "properties": {}}
         desc = tdef.get("description") or f"MCP tool '{tool_name}' from server '{server}'."
+        # An MCP tool can do anything the server can — file changes, API writes,
+        # deploys. Treat it as read-only only if the server says so (the spec's
+        # readOnlyHint annotation) or the user listed it as such.
+        declared = list((spec or {}).get("readonly_tools") or [])
+        read_only = bool((tdef.get("annotations") or {}).get("readOnlyHint")) or (
+            tool_name in declared
+        )
 
-        def run(args: dict, ctx: ToolContext, _client=client, _name=tool_name) -> str:
+        def run(
+            args: dict, ctx: ToolContext, _client=client, _name=tool_name,
+            _full=full, _ro=read_only,
+        ) -> str:
+            if ctx.permissions.plan_mode and not _ro:
+                return (
+                    f"Blocked: plan mode is read-only, and the MCP tool '{_name}' may "
+                    "change state outside this machine. Use it after the plan is approved "
+                    "(or mark it in readonly_tools for this server if it only reads)."
+                )
+            target = json.dumps(args, default=str)[:300]
+            ok, reason = ctx.permissions.gate_tool(_full, target, read_only=_ro)
+            if not ok:
+                return reason or "Denied: the MCP tool was not called."
             try:
                 return ctx.truncate(_client.call(_name, args))
             except Exception as exc:

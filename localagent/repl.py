@@ -30,6 +30,7 @@ BUILTIN_COMMANDS = {
     "models": "List local models + tiers", "model": "Switch the model",
     "skills": "List skills", "tools": "List tools", "memory": "Show project memory",
     "commands": "List custom commands", "mcp": "List MCP servers", "agents": "List sub-agents",
+    "hooks": "List configured lifecycle hooks",
     "todos": "Show the task checklist", "compact": "Summarize older turns",
     "context": "Show context usage", "cost": "Show context usage",
     "save": "Save the conversation", "resume": "Resume a saved conversation",

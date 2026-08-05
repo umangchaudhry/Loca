@@ -42,6 +42,7 @@ HELP = """\
   /commands        List user-defined slash commands (.loca/commands/*.md)
   /mcp             List connected MCP servers and their tools
   /agents          List named sub-agents (.loca/agents/*.md)
+  /hooks           List configured lifecycle hooks (and rejected entries)
   /todos           Show the current task checklist
   /compact         Summarize older turns to free up context now
   /context, /cost  Show context-window usage and token estimates
@@ -345,6 +346,9 @@ def _slash(agent: Agent, line: str) -> bool:
         console.print("[bold]MCP servers[/bold]\n" + agent.mcp.describe())
     elif cmd == "/agents":
         console.print("[bold]Named sub-agents[/bold]\n" + agent.agentdefs.catalog())
+    elif cmd == "/hooks":
+        # Hook commands are untrusted config text — escape before printing.
+        console.print("[bold]Lifecycle hooks[/bold]\n" + safe(agent.hooks.describe()))
     elif cmd == "/init":
         from . import setup
 

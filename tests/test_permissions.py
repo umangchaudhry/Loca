@@ -136,13 +136,12 @@ def test_workspace_sandbox(tmp_path):
     assert m.gate_path("write_file", tmp_path.parent / "outside.txt", "write")[0] is False
 
 
-def test_prompt_renders_brackets_literally(tmp_path, monkeypatch):
-    # Rich markup must not eat the [y]/[n]/[a] mnemonics or bracket globs in the
-    # command itself (regression: prompt showed "es / o / lways allow ...").
+def test_prompt_shows_untrusted_text_literally(tmp_path, monkeypatch):
+    """Rich markup must not eat a bracket glob in the command, nor the menu labels
+    (regression: the old [y]/[n]/[a] hint rendered as "es / o / lways allow")."""
     from contextlib import nullcontext
 
     import localagent.repl as repl
-    from localagent.permissions import Prompt
 
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(repl, "suspend_interrupt", nullcontext)
@@ -151,12 +150,16 @@ def test_prompt_renders_brackets_literally(tmp_path, monkeypatch):
     console = Console(file=buf, force_terminal=False, width=200)
     m = PermissionManager(Config(workspace=str(tmp_path)), console, tmp_path)
 
-    def fake_ask(prompt, choices=None, default=None):
-        console.print(prompt)  # render the hint the way Prompt.ask would
-        return "n"
+    shown = {}
 
-    monkeypatch.setattr(Prompt, "ask", fake_ask)
-    m.gate_shell('rm -f "*.py[co]"')
-    out = buf.getvalue()
-    assert "[y]es / [n]o / [a]lways allow this command" in out
-    assert '"*.py[co]"' in out
+    def fake_select(_console, title, options):
+        shown["title"] = title
+        shown["options"] = options
+        return options.index("No")
+
+    monkeypatch.setattr(repl, "select", fake_select)
+    ok, reason = m.gate_shell('rm -f "*.py[co]"')
+
+    assert ok is False
+    assert '"*.py[co]"' in buf.getvalue()  # the command survived markup rendering
+    assert any("always allow" in o for o in shown["options"])

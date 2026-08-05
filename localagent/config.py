@@ -179,6 +179,9 @@ class Config:
     max_parallel_agents: int = 4  # max sub-agents run concurrently by spawn_agents
     shell_timeout: int = 120  # seconds before a shell command is killed
     max_output_chars: int = 16000  # truncate tool output longer than this
+    # Default seconds before a lifecycle hook command is killed; an individual
+    # [[hooks]] entry may override it with its own `timeout` key (see hooks.py).
+    hook_timeout: int = 60
 
     # --- Workspace / capabilities ---
     workspace: str = "."  # directory the agent operates in
