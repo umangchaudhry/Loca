@@ -126,12 +126,13 @@ def test_the_cancel_flag_is_cleared_for_the_next_turn(make_agent):
 def test_one_failing_subagent_does_not_discard_the_others(make_agent):
     agent = make_agent(max_parallel_agents=3)
 
-    calls = {"n": 0}
     original = agent._run_one
 
+    # Keyed by TASK, not by call order: workers run concurrently, so which task is
+    # served second is up to the scheduler (this test failed on 3.13 and passed on
+    # 3.12 for exactly that reason).
     def flaky(task, tier, context, depth, tag, agent_name=None, **kw):
-        calls["n"] += 1
-        if calls["n"] == 2:
+        if task == "beta":
             raise RuntimeError("this worker exploded")
         return f"result for {task}"
 
@@ -143,9 +144,9 @@ def test_one_failing_subagent_does_not_discard_the_others(make_agent):
     finally:
         agent._run_one = original
 
-    assert "result for alpha" in result
+    assert "result for alpha" in result  # a sibling's work survives
     assert "result for gamma" in result
-    assert "[error]" in result and "exploded" in result
+    assert "[error]" in result and "exploded" in result  # and the failure is reported
 
 
 def test_a_step_exhausted_subagent_is_labelled_incomplete(make_agent):

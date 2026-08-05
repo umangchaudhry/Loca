@@ -1,4 +1,7 @@
-import tomllib
+try:  # Python 3.11+
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 (see config.py)
+    import tomli as tomllib
 
 from localagent import hardware, setup
 
