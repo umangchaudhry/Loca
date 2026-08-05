@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.prompt import Confirm
 
 from . import hardware
@@ -54,7 +55,7 @@ def run_init(console: Console, models_dir, assume_yes: bool = False) -> bool:
             try:
                 pull(n, models_dir)
             except Exception as exc:
-                console.print(f"[red]Failed to download {n}: {exc}[/red]")
+                console.print(f"[red]Failed to download {n}: {escape(str(exc))}[/red]")
                 return False
 
     path = write_config(models_dir, ram)

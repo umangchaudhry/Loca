@@ -27,6 +27,7 @@ import threading
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape
 
 from .tools.base import Tool, ToolContext
 
@@ -195,7 +196,10 @@ class MCPManager:
             try:
                 client.start()
             except Exception as exc:
-                self.console.print(f"[red]MCP server '{name}' failed to start: {exc}[/red]")
+                self.console.print(
+                    f"[red]MCP server '{escape(name)}' failed to start: "
+                    f"{escape(str(exc))}[/red]"
+                )
                 continue
             self.clients.append(client)
             for tdef in client.tools:

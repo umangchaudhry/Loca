@@ -24,6 +24,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 
 EVENTS = {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"}
 
@@ -75,7 +76,7 @@ class HookManager:
                     },
                 )
             except Exception as exc:
-                self.console.print(f"[red]Hook error ({event}): {exc}[/red]")
+                self.console.print(f"[red]Hook error ({event}): {escape(str(exc))}[/red]")
                 continue
             out = (proc.stdout or "").strip()
             err = (proc.stderr or "").strip()

@@ -7,6 +7,7 @@ from typing import Any
 
 from rich.panel import Panel
 from rich.prompt import Prompt
+from rich.text import Text
 
 from .base import Tool, ToolContext
 
@@ -85,7 +86,9 @@ def _present_plan(args: dict[str, Any], ctx: ToolContext) -> str:
     plan = args.get("plan", "").strip()
     if not plan:
         return "Error: 'plan' is required."
-    ctx.console.print(Panel(plan, title="Proposed plan", border_style="green"))
+    # Text(), not a bare string: Panel renders strings as Rich markup, so a plan
+    # mentioning "[/yellow]" would raise instead of reaching the user.
+    ctx.console.print(Panel(Text(plan), title="Proposed plan", border_style="green"))
     core = ctx.core
     if not sys.stdin.isatty():
         return (
@@ -144,7 +147,7 @@ def _ask_user(args: dict[str, Any], ctx: ToolContext) -> str:
         else []
     )
 
-    ctx.console.print(Panel(question, title="Question for you", border_style="cyan"))
+    ctx.console.print(Panel(Text(question), title="Question for you", border_style="cyan"))
     from .. import repl  # arrow-key menu; suspend the Esc listener while prompting
 
     answer = ""
@@ -156,7 +159,7 @@ def _ask_user(args: dict[str, Any], ctx: ToolContext) -> str:
             return "The user dismissed the question without answering. Proceed with your best judgment."
         if choice < len(options):
             answer = options[choice]
-            ctx.console.print(f"[cyan]→ {answer}[/cyan]")
+            ctx.console.print(Text(f"→ {answer}", style="cyan"))
             return f"The user chose: {answer}"
         # "Other" selected — fall through to free-text entry.
 
@@ -184,7 +187,7 @@ def _update_todos(args: dict[str, Any], ctx: ToolContext) -> str:
     marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
     lines = [f"{marks.get(t['status'], '[ ]')} {t['content']}" for t in cleaned]
     rendered = "\n".join(lines) or "(empty)"
-    ctx.console.print(Panel(rendered, title="To-dos", border_style="blue"))
+    ctx.console.print(Panel(Text(rendered), title="To-dos", border_style="blue"))
     return "Todos updated:\n" + rendered
 
 

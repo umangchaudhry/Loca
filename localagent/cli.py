@@ -9,10 +9,12 @@ from pathlib import Path
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
-from . import __version__, download, repl, session as sessions
+from . import __version__, display, download, repl, session as sessions
 from .agent import Agent
 from .config import VALID_EFFORT, VALID_MODES, VALID_ROUTING, load_config
+from .display import safe
 from .localmodels import discover, resolve_models_dir
 from .mentions import build_turn_content
 
@@ -222,9 +224,9 @@ def _slash(agent: Agent, line: str) -> bool:
         if arg:
             try:
                 agent.permissions.set_mode(arg)
-                console.print(f"Permission mode set to [yellow]{arg}[/yellow].")
+                console.print(f"Permission mode set to [yellow]{safe(arg)}[/yellow].")
             except ValueError as exc:
-                console.print(f"[red]{exc}[/red]")
+                console.print(f"[red]{safe(exc)}[/red]")
         else:
             console.print(f"Permission mode: [yellow]{agent.permissions.mode}[/yellow]")
     elif cmd == "/plan":
@@ -239,9 +241,9 @@ def _slash(agent: Agent, line: str) -> bool:
         if arg:
             try:
                 agent.set_effort(arg)
-                console.print(f"Effort set to [yellow]{arg}[/yellow].")
+                console.print(f"Effort set to [yellow]{safe(arg)}[/yellow].")
             except ValueError as exc:
-                console.print(f"[red]{exc}[/red]")
+                console.print(f"[red]{safe(exc)}[/red]")
         else:
             console.print(f"Effort: [yellow]{agent.config.effort}[/yellow]")
     elif cmd == "/route":
@@ -254,7 +256,7 @@ def _slash(agent: Agent, line: str) -> bool:
                 console.print("[red]auto routing needs 2+ model tiers (see /models)[/red]")
             else:
                 agent.config.routing_mode = arg
-                console.print(f"Routing mode set to [yellow]{arg}[/yellow].")
+                console.print(f"Routing mode set to [yellow]{safe(arg)}[/yellow].")
         else:
             console.print(f"Routing mode: [yellow]{agent.config.routing_mode}[/yellow]")
     elif cmd == "/tier":
@@ -267,7 +269,7 @@ def _slash(agent: Agent, line: str) -> bool:
             else:
                 agent.config.default_tier = arg
                 agent.main.tier = arg
-                console.print(f"Default tier set to [cyan]{arg}[/cyan].")
+                console.print(f"Default tier set to [cyan]{safe(arg)}[/cyan].")
         else:
             console.print(f"Default tier: [cyan]{agent.models.default_tier()}[/cyan]")
     elif cmd == "/models":
@@ -292,11 +294,11 @@ def _slash(agent: Agent, line: str) -> bool:
             else:
                 agent.models.spec(tier).model = arg
                 agent.models._clients.pop(tier, None)  # rebuild client with the new id
-                console.print(f"Set tier [cyan]{tier}[/cyan] model id to [cyan]{arg}[/cyan].")
+                console.print(f"Set tier [cyan]{tier}[/cyan] model id to [cyan]{safe(arg)}[/cyan].")
         else:
             spec = agent.models.spec(tier)
             cur = Path(spec.gguf).name if spec.gguf else (spec.model or "(auto)")
-            console.print(f"Tier [cyan]{tier}[/cyan] model: [cyan]{cur}[/cyan]")
+            console.print(f"Tier [cyan]{tier}[/cyan] model: [cyan]{safe(cur)}[/cyan]")
     elif cmd == "/skills":
         console.print(agent.skills.catalog())
     elif cmd == "/tools":
@@ -306,7 +308,7 @@ def _slash(agent: Agent, line: str) -> bool:
         if not mem.is_absolute():
             mem = agent.workspace / mem
         if mem.is_file():
-            console.print(Panel(mem.read_text(encoding="utf-8"), title=str(mem)))
+            console.print(Panel(Text(mem.read_text(encoding="utf-8")), title=str(mem)))
         else:
             console.print(f"[dim]No memory file at {mem}[/dim]")
     elif cmd == "/todos":
@@ -314,22 +316,22 @@ def _slash(agent: Agent, line: str) -> bool:
             console.print("[dim]No todos.[/dim]")
         else:
             marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
-            console.print("\n".join(f"{marks.get(t['status'], '[ ]')} {t['content']}" for t in agent.todos))
+            console.print("\n".join(f"{marks.get(t['status'], '[ ]')} {safe(t['content'])}" for t in agent.todos))
     elif cmd == "/save":
         try:
             name = sessions.save(agent, arg or None)
-            console.print(f"Saved session as [green]{name}[/green].")
+            console.print(f"Saved session as [green]{safe(name)}[/green].")
         except Exception as exc:
-            console.print(f"[red]Save failed: {exc}[/red]")
+            console.print(f"[red]Save failed: {safe(exc)}[/red]")
     elif cmd == "/resume":
         if not arg:
             names = sessions.list_sessions()
             console.print("Saved sessions:\n" + ("\n".join(f"  - {n}" for n in names) or "  (none)"))
         else:
             try:
-                console.print(sessions.resume(agent, arg))
+                console.print(safe(sessions.resume(agent, arg)))
             except Exception as exc:
-                console.print(f"[red]Resume failed: {exc}[/red]")
+                console.print(f"[red]Resume failed: {safe(exc)}[/red]")
     elif cmd == "/sessions":
         names = sessions.list_sessions()
         console.print("Saved sessions:\n" + ("\n".join(f"  - {n}" for n in names) or "  (none)"))
@@ -368,9 +370,9 @@ def _slash(agent: Agent, line: str) -> bool:
             if rendered:
                 agent.run_turn(rendered)
             else:
-                console.print(f"[red]MCP prompt '{name}' returned nothing.[/red]")
+                console.print(f"[red]MCP prompt '{safe(name)}' returned nothing.[/red]")
         else:
-            console.print(f"[red]Unknown command: {cmd}[/red] (try /help)")
+            console.print(f"[red]Unknown command: {safe(cmd)}[/red] (try /help)")
     return True
 
 
@@ -422,7 +424,7 @@ def _interactive(agent: Agent) -> None:
         try:
             content, attached = build_turn_content(line, agent.workspace)
             if attached:
-                console.print(f"[dim](attached: {', '.join(attached)})[/dim]")
+                console.print(f"[dim](attached: {safe(', '.join(attached))})[/dim]")
                 agent.note_seen_paths(attached)  # attached files count as read
             # Run the turn with the input area kept live: typing queues the next
             # message, Shift+Tab changes mode, Esc interrupts, Ctrl-C quits.
@@ -435,7 +437,7 @@ def _interactive(agent: Agent) -> None:
             console.print("\n[dim]Bye.[/dim]")
             return
         except Exception as exc:
-            console.print(f"[red]Error: {type(exc).__name__}: {exc}[/red]")
+            console.print(display.err_line(exc))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -453,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             provision.setup_llama(console)
         except Exception as exc:
-            console.print(f"[red]Setup failed: {exc}[/red]")
+            console.print(f"[red]Setup failed: {safe(exc)}[/red]")
             return 1
         return 0
 
@@ -466,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             download.pull(args.pull, config.models_dir)
         except Exception as exc:
-            console.print(f"[red]Pull failed: {exc}[/red]")
+            console.print(f"[red]Pull failed: {safe(exc)}[/red]")
             return 1
         console.print(f"[green]Downloaded[/green] {args.pull} → {resolve_models_dir(config.models_dir)}")
         return 0
@@ -498,14 +500,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         agent = Agent(config, console=console)
     except Exception as exc:
-        console.print(f"[red]Failed to start: {exc}[/red]")
+        console.print(f"[red]Failed to start: {safe(exc)}[/red]")
         return 1
 
     if args.resume:
         try:
-            console.print(sessions.resume(agent, args.resume))
+            console.print(safe(sessions.resume(agent, args.resume)))
         except Exception as exc:
-            console.print(f"[red]Resume failed: {exc}[/red]")
+            console.print(f"[red]Resume failed: {safe(exc)}[/red]")
             return 1
 
     # Resolve the default tier's model now so we fail fast with a friendly message.
@@ -528,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
 
     start = agent.hooks.run("SessionStart", payload={"workspace": str(agent.workspace)})
     if start.output:
-        console.print(f"[dim][SessionStart hook]\n{start.output}[/dim]")
+        console.print(f"[dim][SessionStart hook]\n{safe(start.output)}[/dim]")
 
     try:
         if args.prompt:

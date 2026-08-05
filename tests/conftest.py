@@ -28,6 +28,10 @@ def make_agent(tmp_path, monkeypatch):
         cfg = Config(
             workspace=str(tmp_path),
             models_dir=str(models),
+            # A discard port by default: no test may reach a real server (an
+            # OpenAI-compatible server running on the developer's machine would
+            # otherwise change what these tests observe).
+            base_url=overrides.pop("base_url", "http://127.0.0.1:9/v1"),
             stream=False,
             permission_mode=overrides.pop("permission_mode", "auto"),
             **overrides,

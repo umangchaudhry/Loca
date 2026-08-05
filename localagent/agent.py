@@ -22,6 +22,7 @@ from .agentdefs import AgentDefManager
 from .background import BackgroundManager
 from .commands import CommandManager
 from .config import Config, EFFORT_PROFILES
+from .display import safe
 from .hooks import HookManager
 from .llm import ModelRegistry, reasoning_content_of
 from .mcp import MCPManager
@@ -336,7 +337,7 @@ class AgentRunner:
 
             if clean_content:
                 if self._is_sub:
-                    self._emit(f"[dim]{self._prefix}{clean_content}[/dim]")
+                    self._emit(f"[dim]{self._prefix}{safe(clean_content)}[/dim]")
                 elif render_markdown:
                     if streaming:
                         console.print()  # close any dangling streamed reasoning line
@@ -344,7 +345,7 @@ class AgentRunner:
                 elif streaming:
                     pass  # already printed live via on_text
                 else:
-                    console.print(clean_content)
+                    console.print(clean_content, markup=False, highlight=False)
                 final_text = clean_content
 
             if not tool_calls:
@@ -369,9 +370,9 @@ class AgentRunner:
             pass  # parse error already captured above
         elif self.allowed_tools is not None and name not in self.allowed_tools:
             result = f"Tool '{name}' is not permitted for this sub-agent (allowed: {', '.join(self.allowed_tools)})."
-            self._emit(f"[dim]{self._prefix}✗ {name} (not permitted)[/dim]")
+            self._emit(f"[dim]{self._prefix}✗ {safe(name)} (not permitted)[/dim]")
         else:
-            self._emit(f"[dim]{self._prefix}→ {name}({_brief_args(args)})[/dim]")
+            self._emit(f"[dim]{self._prefix}→ {name}({safe(_brief_args(args))})[/dim]")
             pre = self.core.hooks.run("PreToolUse", tool_name=name, payload={"tool": name, "args": args})
             if pre.blocked:
                 result = f"Blocked by a PreToolUse hook: {pre.output or 'no reason given'}"
@@ -565,7 +566,9 @@ class Agent:
             try:
                 self.llama.start(tier, spec)
             except Exception as exc:
-                self.console.print(f"[yellow]Could not preload tier '{tier}': {exc}[/yellow]")
+                self.console.print(
+                    f"[yellow]Could not preload tier '{tier}': {safe(exc)}[/yellow]"
+                )
                 continue
             started.append(tier)
             used += cost
@@ -714,7 +717,7 @@ class Agent:
 
         skill = self.skills.get(name)
         if skill is None:
-            self.console.print(f"[red]No skill named '{name}'.[/red]")
+            self.console.print(f"[red]No skill named '{safe(name)}'.[/red]")
             return ""
         body = skill.body.replace("$ARGUMENTS", arg)
         try:
@@ -851,7 +854,8 @@ class Agent:
         who += f" '{agent}'" if agent else ""
         with self.io_lock:
             self.console.print(
-                f"[magenta]{indent}∟ sub-agent{who} (tier: {chosen}):[/magenta] {task[:100]}"
+                f"[magenta]{indent}∟ sub-agent{safe(who)} (tier: {chosen}):[/magenta] "
+                f"{safe(task[:100])}"
             )
         runner = AgentRunner(
             self,
@@ -867,7 +871,7 @@ class Agent:
             prompt = f"Context from the main agent:\n{context}\n\nYour task:\n{task}"
         result = runner.run(prompt)
         with self.io_lock:
-            self.console.print(f"[magenta]{indent}∟ sub-agent{who} done[/magenta]")
+            self.console.print(f"[magenta]{indent}∟ sub-agent{safe(who)} done[/magenta]")
         return result
 
 

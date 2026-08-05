@@ -551,7 +551,9 @@ class _LiveTurn:
                 self.console.print("\n[yellow]⎿ Interrupted.[/yellow]")
             except Exception as exc:  # mirror the REPL loop's error report
                 self.status = "error"
-                self.console.print(f"[red]Error: {type(exc).__name__}: {exc}[/red]")
+                from .display import err_line
+
+                self.console.print(err_line(exc))
             finally:
                 self.done.set()
                 # Keep nudging until the main thread confirms: a single nudge
