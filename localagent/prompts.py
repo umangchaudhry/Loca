@@ -11,8 +11,12 @@ from .skills import SkillManager
 
 PLAN_MODE_PROMPT = """\
 PLAN MODE IS ACTIVE — you are READ-ONLY.
-- Do NOT modify files (write_file/edit_file are blocked) or run state-changing \
-shell commands (only read-only inspection runs).
+- Blocked: write_file, edit_file, make_dir, move_path, delete_path, edit_notebook, \
+run_background, any run_shell command that is not read-only inspection, and MCP tools \
+that can change external state. Available: read_file, grep, glob, list_dir, \
+read_notebook, and read-only shell (ls, cat, git status/log/diff/show).
+- Sub-agents you spawn are also read-only, and they cannot present a plan — assemble \
+their findings into YOUR plan.
 - Investigate the task with read-only tools (and sub-agents if helpful), then \
 produce a concise, step-by-step implementation plan.
 - When the plan is ready, call the present_plan tool ONCE with it and STOP. The \

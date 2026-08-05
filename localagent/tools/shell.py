@@ -15,9 +15,12 @@ def _run_shell(args: dict[str, Any], ctx: ToolContext) -> str:
 
     if ctx.permissions.plan_mode and not ctx.permissions.is_read_only(command):
         return (
-            "Blocked: plan mode is read-only. This command may change state. "
-            "Use read-only commands to investigate, then call present_plan and "
-            "wait for approval before running mutating commands."
+            "Blocked: plan mode is read-only, and this command may change state. "
+            "Investigate with the read_file / grep / glob tools, or with commands that "
+            "only read: ls, cat, head, tail, wc, grep, rg, diff, find (without -delete "
+            "or -exec), and git status/log/diff/show/blame/rev-parse. Note `sed`, `awk` "
+            "and `env` are NOT allowed here (sed -i and awk can write files, env can run "
+            "anything). Then call present_plan and wait for approval."
         )
 
     ok, reason = ctx.permissions.gate_shell(command)

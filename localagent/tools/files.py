@@ -87,6 +87,9 @@ def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args["path"])
     if not path.is_file():
         return f"Error: no such file: {path}"
+    ok, reason = ctx.permissions.gate_read("read_file", path)
+    if not ok:
+        return reason or "Denied: file was not read."
     suffix = path.suffix.lower()
     if suffix in _IMAGE_MIME:
         return _read_image(path, ctx, suffix)
@@ -195,9 +198,12 @@ def _read_pdf(path: Path, ctx: ToolContext) -> str:
 
 
 _PLAN_BLOCK = (
-    "Blocked: plan mode is read-only — no file changes allowed yet. Do NOT try to leave "
-    "plan mode with other tools (e.g. set_model); only the user can, by approving your "
-    "plan. Finish investigating, call present_plan ONCE, and wait for approval."
+    "Blocked: plan mode is read-only. Blocked here: write_file, edit_file, make_dir, "
+    "move_path, delete_path, edit_notebook, run_background, non-read-only run_shell, and "
+    "MCP tools that can change external state. Still available: read_file, grep, glob, "
+    "list_dir, read_notebook, and read-only shell (ls, cat, git status/log/diff/show). "
+    "Do NOT try to leave plan mode with other tools (e.g. set_model); only the user can, "
+    "by approving your plan. Finish investigating, call present_plan ONCE, and wait."
 )
 
 
@@ -287,6 +293,9 @@ def _list_dir(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args.get("path", "."))
     if not path.is_dir():
         return f"Error: not a directory: {path}"
+    ok, reason = ctx.permissions.gate_read("list_dir", path)
+    if not ok:
+        return reason or "Denied: directory was not listed."
     entries = []
     for child in sorted(path.iterdir()):
         suffix = "/" if child.is_dir() else ""
@@ -312,11 +321,20 @@ def _move_path(args: dict[str, Any], ctx: ToolContext) -> str:
     dst = ctx.resolve(args["dst"])
     if not src.exists():
         return f"Error: source does not exist: {src}"
-    ok, reason = ctx.permissions.gate_path("move_path", dst, f"Move {src} -> {dst}")
+    action = f"Move {src} -> {dst}" + (" (overwrites the destination)" if dst.exists() else "")
+    ok, reason = ctx.permissions.gate_move(src, dst, action)
     if not ok:
         return reason or "Denied."
+    was_full = ctx.seen_full(src)
+    seen = ctx.is_seen(src)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dst))
+    # Carry the grounding state across the rename, and drop it for the old path:
+    # otherwise moving a file onto a never-read path laundered away the
+    # read-before-edit guard for the destination.
+    ctx.forget_seen(src)
+    if seen:
+        ctx.mark_seen(dst, full=was_full)
     return f"Moved {src} -> {dst}"
 
 
@@ -327,7 +345,11 @@ def _delete_path(args: dict[str, Any], ctx: ToolContext) -> str:
     if not path.exists():
         return f"Error: does not exist: {path}"
     kind = "directory tree" if path.is_dir() else "file"
-    ok, reason = ctx.permissions.gate_path("delete_path", path, f"DELETE {kind} {path}")
+    # force_ask: deletion is the one action no mode performs silently — the tool has
+    # always advertised "always gated by permission", but auto/allowlist skipped it.
+    ok, reason = ctx.permissions.gate_path(
+        "delete_path", path, f"DELETE {kind} {path}", force_ask=True
+    )
     if not ok:
         return reason or "Denied."
     if path.is_dir():

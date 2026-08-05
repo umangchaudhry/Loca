@@ -27,13 +27,16 @@ except ModuleNotFoundError:  # pragma: no cover - fallback for 3.10
 USER_CONFIG_PATH = Path.home() / ".config" / "loca" / "config.toml"
 PROJECT_CONFIG_NAME = "loca.toml"
 
-# Commands that are safe to auto-run in "allowlist" permission mode.
-# These are read-only / inspection commands by default. Edit freely.
+# Commands "allowlist" mode may run without asking.
+#
+# These are NOT read-only and this is NOT a sandbox: python, pip, npm, cargo, go and
+# git all execute arbitrary code (`python -c ...`, a package's install hook, a git
+# hook). Allowlist mode is a convenience for a trusted project directory. Genuinely
+# read-only commands (ls, cat, grep, git status, …) don't need to be listed: they are
+# classified in permissions.py and never prompt in any mode.
 DEFAULT_ALLOWLIST = [
-    "ls", "pwd", "cat", "head", "tail", "wc", "echo", "date", "whoami",
-    "grep", "rg", "find", "tree", "stat", "file", "which", "type",
     "git", "python", "python3", "pip", "pip3", "node", "npm", "pnpm",
-    "uv", "cargo", "go", "ruff", "pytest", "jq", "env", "uname",
+    "uv", "cargo", "go", "ruff", "pytest", "make",
 ]
 
 VALID_MODES = ("ask", "allowlist", "auto")
