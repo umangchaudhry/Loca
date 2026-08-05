@@ -58,26 +58,52 @@ def profile_for(name: str) -> dict | None:
     return None
 
 
-# Per-family reasoning controls, keyed off Loca's effort level (sent raw to the
-# server via extra_body) — so effort scales *real* thinking, not just tier/steps.
-#   gpt-oss: native reasoning_effort low/medium/high.
-#   thinking/hybrid models: a reasoning-token budget (llama.cpp thinking_budget_tokens),
-#     verified to change reasoning length. None = uncapped (think freely). Budgets are
-#     kept generous — very tight budgets hurt quality.
+# Per-family reasoning controls, keyed off Loca's effort level (sent via
+# extra_body) — so effort scales *real* thinking, not just tier/steps.
+#   gpt-oss: reasoning_effort low/medium/high. It must travel inside
+#     ``chat_template_kwargs`` — llama.cpp passes those variables to the model's
+#     chat template (which is what reads reasoning_effort); a top-level
+#     ``reasoning_effort`` body field is an OpenAI-API-ism llama.cpp never reads,
+#     so it silently did nothing.
+#   hybrid models (Qwen3.5/3.6 — thinking is optional): at LOW effort, turn
+#     thinking off entirely via the template's ``enable_thinking`` switch. Never
+#     for always-thinking families (DeepSeek-R1 distills, QwQ, *-Thinking-*):
+#     their templates have no such switch and forcing it breaks or is ignored.
+#   thinking models otherwise: a reasoning-token budget
+#     (thinking_budget_tokens), verified to change reasoning length. None =
+#     uncapped (think freely). Budgets are kept generous — very tight budgets
+#     hurt quality.
 _GPT_OSS_EFFORT = {"low": "low", "medium": "medium", "high": "high", "max": "high"}
 _THINK_BUDGET = {"low": 512, "medium": 2048, "high": 8192, "max": None}
 _THINKING_FAMILIES = (
     "thinking", "qwen3.6", "qwen3_6", "qwen3.5", "qwen3_5",
     "deepseek-r1", "deepseek_r1", "qwq", "nemotron", "cogito", "magistral",
 )
+# Families whose chat template supports toggling thinking on/off per request.
+_HYBRID_FAMILIES = ("qwen3.6", "qwen3_6", "qwen3.5", "qwen3_5")
+# Markers of ALWAYS-thinking variants: even a hybrid family name plus one of
+# these is a thinking-only model (e.g. Qwen3-…-Thinking-2507) with no toggle.
+_ALWAYS_THINKING = ("thinking", "deepseek-r1", "deepseek_r1", "qwq", "r1-distill")
+
+
+def _is_hybrid(n: str) -> bool:
+    return any(k in n for k in _HYBRID_FAMILIES) and not any(
+        k in n for k in _ALWAYS_THINKING
+    )
 
 
 def reasoning_request(name: str, effort: str) -> dict:
     """Per-request reasoning controls for a model family at the given effort level."""
     n = (name or "").lower()
     if "gpt-oss" in n or "gpt_oss" in n:
-        return {"reasoning_effort": _GPT_OSS_EFFORT.get(effort, "medium")}
+        return {
+            "chat_template_kwargs": {
+                "reasoning_effort": _GPT_OSS_EFFORT.get(effort, "medium")
+            }
+        }
     if any(k in n for k in _THINKING_FAMILIES):
+        if effort == "low" and _is_hybrid(n):
+            return {"chat_template_kwargs": {"enable_thinking": False}}
         budget = _THINK_BUDGET.get(effort, 2048)
         return {"thinking_budget_tokens": budget} if budget is not None else {}
     return {}

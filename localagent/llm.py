@@ -57,6 +57,26 @@ def _is_transient(exc: Exception) -> bool:
     return "timeout" in name or "connection" in name
 
 
+def _is_connection_error(exc: Exception) -> bool:
+    """True only for connection/timeout-class failures — the server never
+    answered. A 500 from a LIVE server carries a status code and must NOT count:
+    restarting a healthy server because one request failed would drop 20+ GB of
+    loaded weights for nothing."""
+    if isinstance(getattr(exc, "status_code", None), int):
+        return False  # the server answered; it is alive
+    try:
+        from openai import APIConnectionError, APITimeoutError
+
+        if isinstance(exc, (APIConnectionError, APITimeoutError)):
+            return True
+    except Exception:
+        pass
+    if isinstance(exc, (ConnectionError, TimeoutError, httpx.TransportError)):
+        return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "connection" in name
+
+
 def reasoning_content_of(obj: Any) -> str | None:
     """Extract a model's reasoning text from an OpenAI-style message/delta. llama.cpp
     returns thinking in a non-standard ``reasoning_content`` field, which the SDK keeps
@@ -194,7 +214,8 @@ class LLMClient:
         ``on_text(text, is_reasoning)`` receives streamed deltas as they arrive — the
         model's thinking (which llama.cpp surfaces in ``reasoning_content``) is flagged
         is_reasoning=True. ``reasoning`` carries per-request reasoning controls, e.g.
-        ``{"reasoning_effort": "high"}`` for gpt-oss; they're sent raw to the server.
+        ``{"chat_template_kwargs": {"reasoning_effort": "high"}}`` for gpt-oss
+        (llama.cpp feeds these to the chat template); they're merged into the body.
         ``max_tokens`` overrides the client default for this request (the agent scales
         it by effort — effort can change mid-session, so it can't be baked in here).
         """
@@ -361,13 +382,21 @@ class ModelRegistry:
         tier = tier or self.default_tier()
         if tier not in self._specs:
             raise ValueError(f"Unknown model tier {tier!r}. Tiers: {self.tiers()}")
+        s = self._specs[tier]
+        c = self.config
+        base_url = s.base_url or c.base_url
+        if s.gguf and self.server_manager is not None:
+            # The cache must not be trusted for managed tiers: the server may have
+            # died since the client was built (its cached base_url would point at a
+            # corpse), and a respawn lands on a NEW port. Re-ensure on every call —
+            # a no-op when the server is alive and ready — and rebuild the client
+            # whenever the base_url moved.
+            base_url = self.server_manager.ensure(tier, s)
+            self.server_manager.mark_used(tier)
+            cached = self._clients.get(tier)
+            if cached is not None and cached.base_url != base_url:
+                self._clients.pop(tier, None)
         if tier not in self._clients:
-            s = self._specs[tier]
-            c = self.config
-            base_url = s.base_url or c.base_url
-            if s.gguf and self.server_manager is not None:
-                # Spawns if not already preloaded at startup; waits for the load.
-                base_url = self.server_manager.ensure(tier, s)
             temperature, sampling = self._sampling_for(s)
             self._clients[tier] = LLMClient(
                 base_url=base_url,
@@ -382,6 +411,33 @@ class ModelRegistry:
                 report_usage=bool(s.gguf),  # managed llama-servers support it
             )
         return self._clients[tier]
+
+    def handle_connection_error(self, tier: str | None, exc: Exception) -> bool:
+        """React to a request that failed against a MANAGED tier's server.
+
+        Returns True when a retry is worth it: the error was connection/timeout
+        class (the server never answered — it likely died or moved) and the
+        server is confirmed up again afterward (restarted if needed, on a new
+        port; the stale client is dropped so the next ``client()`` rebuilds it).
+
+        Returns False for anything else: unmanaged tiers, and errors where the
+        server DID answer (a 500 from a live server is a request problem, not a
+        server problem — restarting would throw away a loaded model for nothing).
+
+        May raise: when the server is crash-looping, the manager's bounded
+        restart gives up with a message naming the likely cause (out of memory)
+        and the fix (lower ``ctx`` for the tier / free memory) — that message
+        must reach the user, not be swallowed into a silent False.
+        """
+        tier = tier or self.default_tier()
+        spec = self._specs.get(tier)
+        if spec is None or not spec.gguf or self.server_manager is None:
+            return False
+        if not _is_connection_error(exc):
+            return False
+        self._clients.pop(tier, None)  # its base_url may be stale after a respawn
+        self.server_manager.ensure(tier, spec)  # restarts (bounded) if dead
+        return True
 
     def _sampling_for(self, s: ModelSpec) -> tuple[float, dict[str, Any]]:
         """Resolve (temperature, sampling) for a tier: explicit spec value wins,

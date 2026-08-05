@@ -13,7 +13,9 @@ Configuration is resolved with the following precedence (highest first):
 
 from __future__ import annotations
 
+import difflib
 import os
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -171,12 +173,16 @@ class Config:
     ask_rules: list[str] = field(default_factory=list)
     restrict_to_workspace: bool = True  # prompt for file access outside the workspace
     show_reasoning: bool = True  # show <think> reasoning (dimmed) from local models
+    bell: bool = True  # ring the terminal bell when a slow turn finishes
     render_markdown: bool = True  # render the model's answers as Markdown (code blocks, lists)
     require_read_before_edit: bool = True  # refuse editing/overwriting a file not read this session
     max_steps: int = 25  # max tool-call iterations per user turn (main agent)
     subagent_max_steps: int = 15  # max tool-call iterations for a sub-agent
     max_subagent_depth: int = 2  # how deep sub-agents may spawn sub-agents
     max_parallel_agents: int = 4  # max sub-agents run concurrently by spawn_agents
+    # Cap on the report a sub-agent injects into the parent's context: an unbounded
+    # report can consume the window the parent needs in order to act on it.
+    subagent_result_chars: int = 4000
     shell_timeout: int = 120  # seconds before a shell command is killed
     max_output_chars: int = 16000  # truncate tool output longer than this
     # Default seconds before a lifecycle hook command is killed; an individual
@@ -242,6 +248,18 @@ class Config:
         return self
 
 
+def _warn_unknown_keys(keys, valid, where: str) -> None:
+    """A typo'd config key silently doing nothing is one of the most expensive
+    kinds of bug to find — warn, with a did-you-mean when one is close."""
+    for key in keys:
+        close = difflib.get_close_matches(key, sorted(valid), n=1)
+        hint = f" — did you mean {close[0]!r}?" if close else ""
+        warnings.warn(
+            f"Unknown config key {key!r} in {where}; it is ignored{hint}",
+            stacklevel=2,
+        )
+
+
 def _coerce_models(raw: Any) -> dict[str, ModelSpec]:
     """Turn a parsed [models.*] table into a dict of ModelSpec."""
     out: dict[str, ModelSpec] = {}
@@ -252,10 +270,34 @@ def _coerce_models(raw: Any) -> dict[str, ModelSpec]:
         if isinstance(spec, ModelSpec):
             out[tier] = spec
         elif isinstance(spec, dict):
+            _warn_unknown_keys(
+                (k for k in spec if k not in valid), valid, f"[models.{tier}]"
+            )
             out[tier] = ModelSpec(**{k: v for k, v in spec.items() if k in valid})
         elif isinstance(spec, str):
             out[tier] = ModelSpec(model=spec)  # allow models.small = "id" shorthand
     return out
+
+
+def _apply_auto_ctx(models: dict[str, ModelSpec], kv_cache_type: str) -> None:
+    """Give every managed (gguf) tier with no explicit ``ctx`` a real one.
+
+    Without ``-c``, llama-server runs at its own 4096-token default while Loca's
+    context budgets assume the auto-sized window — the session would overflow the
+    real window long before Loca thought it was full. Sized like autodiscovery:
+    this machine's memory, the KV-cache type actually in use, and (when the GGUF
+    header is readable) the model's true trained context and KV geometry.
+    """
+    from .hardware import auto_ctx, model_kv_profile
+
+    for spec in models.values():
+        if not spec.gguf or spec.ctx:
+            continue
+        path = Path(spec.gguf).expanduser()
+        if not path.is_file():
+            continue  # missing file fails later with a clearer error
+        bpt, native = model_kv_profile(path, kv_cache_type)
+        spec.ctx = auto_ctx(path.stat().st_size, bytes_per_token=bpt, native_max=native)
 
 
 def _load_toml(path: Path) -> dict[str, Any]:
@@ -305,6 +347,9 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
 
     if "models" in data:
         data["models"] = _coerce_models(data["models"])
+        # A hand-written gguf tier without `ctx` would get no -c flag at all
+        # (llama-server's 4k default) while budgets assume far more: auto-size it.
+        _apply_auto_ctx(data["models"], data.get("kv_cache_type", "q8_0"))
 
     # Zero-config: if no tiers are explicitly defined, discover local GGUF files
     # in the models directory and build tiers from them (user drops files; Loca
@@ -324,8 +369,12 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
                 if default_spec.ctx:
                     data["max_context_chars"] = compaction_chars(default_spec.ctx)
 
-    # Only keep keys that Config actually understands.
+    # Only keep keys that Config actually understands — but say so, instead of
+    # silently dropping a typo (e.g. `max_context_char`) on the floor.
     valid_keys = set(Config.__dataclass_fields__.keys())
+    _warn_unknown_keys(
+        (k for k in data if k not in valid_keys), valid_keys, "loca config"
+    )
     filtered = {k: v for k, v in data.items() if k in valid_keys}
     return Config(**filtered).normalized()
 
@@ -333,13 +382,16 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
 def _spec_from_local(lm, kv_cache_type: str = "q8_0") -> ModelSpec:
     """Build a managed-llama-server ModelSpec from a discovered local model, with a
     context window auto-sized to fit this machine's memory. The KV-cache type matters:
-    a quantized cache (the default) costs less memory per token, so more context fits."""
-    from .hardware import auto_ctx, kv_bytes_per_token
+    a quantized cache (the default) costs less memory per token, so more context fits.
+    When the GGUF header is readable, the model's real trained context caps the
+    window and its real KV geometry prices it (else conservative heuristics)."""
+    from .hardware import auto_ctx, model_kv_profile
 
+    bpt, native = model_kv_profile(lm.path, kv_cache_type)
     prof = lm.profile()
     return ModelSpec(
         gguf=str(lm.path),
-        ctx=auto_ctx(lm.size, bytes_per_token=kv_bytes_per_token(kv_cache_type)),
+        ctx=auto_ctx(lm.size, bytes_per_token=bpt, native_max=native),
         description=f"local GGUF · {lm.path.name} (~{lm.size_gb:.0f} GB)",
         temperature=prof.get("temperature"),
         top_p=prof.get("top_p"),

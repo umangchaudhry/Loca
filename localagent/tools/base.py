@@ -93,8 +93,8 @@ class ToolContext:
             return "only partly read"
         return "seen"
 
-    def truncate(self, text: str) -> str:
-        limit = self.config.max_output_chars
+    def truncate(self, text: str, limit: int | None = None) -> str:
+        limit = limit or self.config.max_output_chars
         if len(text) <= limit:
             return text
         head = text[: limit // 2]

@@ -1,6 +1,6 @@
 ---
 name: artifact-design
-description: Design a polished, self-contained HTML page (report, dashboard, diagram, slide). Use before writing any .html deliverable.
+description: Design a polished, self-contained HTML page (report, dashboard, diagram, slide). Use for any .html deliverable.
 ---
 
 # Artifact design

@@ -1,14 +1,24 @@
 import pytest
 
+import localagent.config as config_mod
 from localagent.config import (
     Config,
     ModelSpec,
     _autodiscover_models,
     _coerce_models,
     _spec_from_local,
+    load_config,
 )
 from localagent.llm import ModelRegistry
 from localagent.localmodels import LocalModel
+
+
+@pytest.fixture
+def hermetic_config(tmp_path, monkeypatch):
+    """load_config() must not see this machine's real global config or cwd."""
+    monkeypatch.setattr(config_mod, "USER_CONFIG_PATH", tmp_path / "no-config.toml")
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
 
 
 def test_autodiscover_one_model(tmp_path):
@@ -63,3 +73,50 @@ def test_sampling_explicit_override_wins(tmp_path):
     reg = ModelRegistry(Config(models={"large": ModelSpec(gguf=str(p), temperature=0.1)}))
     temp, _ = reg._sampling_for(reg.spec("large"))
     assert temp == 0.1
+
+
+def test_handwritten_gguf_tier_without_ctx_gets_auto_ctx(hermetic_config):
+    """A hand-written [models.x] with gguf but no ctx used to run llama-server at
+    its 4096 default while Loca budgeted for far more — now ctx is auto-sized at
+    config load, so `-c` is always passed for managed tiers."""
+    p = hermetic_config / "solo.gguf"
+    p.write_bytes(b"x" * 100)
+    cfg = load_config(extra={"models": {"large": {"gguf": str(p)}}})
+
+    spec = cfg.models["large"]
+    assert spec.ctx >= 8192 and spec.ctx % 4096 == 0
+
+    # ... and the resulting llama-server command carries -c.
+    import io
+
+    from rich.console import Console
+
+    from localagent.servers import LlamaServerManager
+
+    cmd = LlamaServerManager(cfg, Console(file=io.StringIO())).build_command(spec, 9999)
+    assert "-c" in cmd
+    assert cmd[cmd.index("-c") + 1] == str(spec.ctx)
+
+
+def test_handwritten_explicit_ctx_is_respected(hermetic_config):
+    p = hermetic_config / "solo.gguf"
+    p.write_bytes(b"x" * 100)
+    cfg = load_config(extra={"models": {"large": {"gguf": str(p), "ctx": 12288}}})
+    assert cfg.models["large"].ctx == 12288
+
+
+def test_unknown_top_level_key_warns_with_suggestion(hermetic_config):
+    with pytest.warns(UserWarning, match="max_context_chars"):
+        cfg = load_config(extra={"max_context_char": 9000})
+    assert cfg.max_context_chars != 9000  # the typo'd key was NOT applied
+
+
+def test_unknown_tier_key_warns_with_suggestion():
+    with pytest.warns(UserWarning, match="ctx"):
+        out = _coerce_models({"large": {"model": "m", "contx": 4096}})
+    assert out["large"].ctx == 0  # the typo'd key was dropped, loudly
+
+
+def test_valid_config_loads_without_warnings(hermetic_config, recwarn):
+    load_config(extra={"max_context_chars": 9000})
+    assert not [w for w in recwarn.list if "Unknown config key" in str(w.message)]

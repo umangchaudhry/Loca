@@ -41,6 +41,7 @@ HELP = """\
   /tools           List enabled tools
   /memory          Show the persistent project memory file
   /commands        List user-defined slash commands (.loca/commands/*.md)
+  /doctor          Diagnose model servers: memory, state, restarts, logs
   /mcp             List connected MCP servers and their tools
   /agents          List named sub-agents (.loca/agents/*.md)
   /hooks           List configured lifecycle hooks (and rejected entries)
@@ -359,6 +360,8 @@ def _slash(agent: Agent, line: str) -> bool:
         console.print(agent.context_report())
     elif cmd == "/commands":
         console.print(agent.commands.catalog())
+    elif cmd == "/doctor":
+        console.print(agent.llama.diagnostics())
     elif cmd == "/mcp":
         console.print("[bold]MCP servers[/bold]\n" + agent.mcp.describe())
     elif cmd == "/agents":
@@ -444,6 +447,9 @@ def _interactive(agent: Agent) -> None:
             continue
         turn_started = time.monotonic()
         try:
+            # A collapsed paste is a placeholder in the input line; the model gets the
+            # real text.
+            line = repl.expand_pastes(session, line)
             content, attached = build_turn_content(line, agent.workspace)
             if attached:
                 names = ", ".join(
@@ -453,7 +459,10 @@ def _interactive(agent: Agent) -> None:
                 agent.note_seen_paths(attached)  # attached files count as read
             # Run the turn with the input area kept live: typing queues the next
             # message, Shift+Tab changes mode, Esc interrupts, Ctrl-C quits.
-            turn = repl.run_turn_live(session, lambda: agent.run_turn(content), console)
+            turn = repl.run_turn_live(
+                session, lambda: agent.run_turn(content), console,
+                on_cancel=agent.request_cancel,  # stops sub-agents, not just the turn
+            )
             if turn is not None:
                 pending.extend(turn.queued)
                 draft = turn.draft
@@ -559,6 +568,12 @@ def main(argv: list[str] | None = None) -> int:
     # loads in the background (which tiers preload is memory-aware — see
     # Agent.preload_local_models). Non-interactive runs skip this: run_turn
     # starts and waits for exactly what it needs anyway.
+    # Adopt a warm server from a previous or parallel session, and reap any 20GB
+    # orphan left behind by a hard kill, before deciding what to load.
+    try:
+        agent.llama.reap_or_adopt()
+    except Exception as exc:
+        console.print(f"[dim](could not check for existing model servers: {safe(exc)})[/dim]")
     preloaded = agent.preload_local_models() if not args.prompt else []
     model_line, needs_setup = _banner_model_line(agent, preloaded)
 
@@ -586,6 +601,9 @@ def main(argv: list[str] | None = None) -> int:
         _interactive(agent)
         return 0
     finally:
+        # Cancel first: otherwise worker threads grind through connection-refused
+        # retries against servers this block is about to kill, and exit hangs.
+        agent.request_cancel()
         agent.mcp.stop_all()
         agent.background.stop_all()
         agent.llama.stop_all()

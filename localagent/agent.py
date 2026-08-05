@@ -12,6 +12,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,8 @@ MAX_CONTINUATIONS = 3
 MAX_API_RECOVERIES = 2
 # How many times a turn may nudge a model that answered with nothing at all.
 MAX_EMPTY_NUDGES = 1
+# How many times a turn may restart a dead model server and retry the same step.
+MAX_SERVER_RECOVERIES = 1
 
 # Starting guess for characters-per-token, refined per tier from server usage
 # stats (Agent.chars_per_token). Prose runs ~4; code and diffs run denser.
@@ -98,6 +101,11 @@ class AgentRunner:
         # survives trimming and mid-turn pruning, and pinned into every window: the
         # model must never lose the statement of what it is doing.
         self.turn_user_msg: dict[str, Any] | None = None
+        # What this runner actually did, for the report a cancelled or step-exhausted
+        # sub-agent hands back (an empty result taught the parent nothing).
+        self.activity: list[str] = []
+        self.final_text = ""
+        self.steps_used = 0
         # Media loaded by tools mid-step (e.g. read_file on an image), drained into
         # the conversation after the step's tool calls so message order stays valid.
         self.pending_images: list[dict[str, Any]] = []
@@ -261,10 +269,29 @@ class AgentRunner:
         # read our depth (works for sequential and parallel sub-agents alike).
         prev = getattr(self.core._tls, "runner", None)
         self.core._tls.runner = self
+        thread = threading.current_thread()
+        if self._is_sub:
+            with self.core.io_lock:
+                self.core._sub_threads.add(thread)
         try:
             return self._run(user_input)
+        except KeyboardInterrupt:
+            if not self._is_sub:
+                raise  # the main turn's interrupt belongs to the REPL
+            return self._partial("[cancelled by the user]")
         finally:
             self.core._tls.runner = prev
+            if self._is_sub:
+                with self.core.io_lock:
+                    self.core._sub_threads.discard(thread)
+
+    def _partial(self, label: str) -> str:
+        """What a sub-agent reports when it did not finish: the label plus whatever it
+        actually managed, so the parent gets facts instead of a bare error."""
+        detail = self.final_text or (
+            "Tool activity: " + "; ".join(self.activity[-8:]) if self.activity else "no output"
+        )
+        return f"{label}\n{detail}"
 
     def _run(self, user_input: str) -> str:
         # A previous turn may have been cut between a tool call and its result
@@ -297,12 +324,18 @@ class AgentRunner:
         continuations = 0
         api_recoveries = 0
         empty_nudges = 0
+        server_recoveries = 0
         # The tool schemas are part of every request's prompt and are big (they
         # dominate the fixed overhead), so context budgets must include them.
         schemas = self.core.registry.schemas(self.allowed_tools)
         schema_chars = len(json.dumps(schemas))
 
         for _ in range(max_steps):
+            if self.core.cancel.is_set():
+                if self._is_sub:
+                    return self._partial("[cancelled by the user]")
+                raise KeyboardInterrupt
+            self.steps_used += 1
             self._ensure_room(schema_chars)
             client = self.core.models.client(self.tier)
             # Scale the response cap with effort — thinking counts against it, and
@@ -323,6 +356,10 @@ class AgentRunner:
             )
             if spinner is not None:
                 spinner.start()
+            # Feeds the toolbar's live "✻ thinking · 12s" indicator (the Rich spinner
+            # above is unreachable while the live input area owns the screen).
+            if not self._is_sub:
+                _repl.turn_phase("thinking")
             _stopped = {"v": False}
 
             def _stop_spinner() -> None:
@@ -347,6 +384,10 @@ class AgentRunner:
 
                 def on_text(delta: str, is_reasoning: bool = False, _rf: ReasoningFilter = rf) -> None:
                     _stop_spinner()  # first token (thinking or output) → drop the spinner
+                    if not self._is_sub:
+                        _repl.turn_tokens(max(1, len(delta) // 4))
+                        if not is_reasoning:
+                            _repl.turn_phase("writing")
                     if is_reasoning:  # the model's thinking, surfaced separately
                         if self.core.config.show_reasoning:
                             console.print(delta, end="", style="dim", markup=False, highlight=False)
@@ -394,9 +435,23 @@ class AgentRunner:
                 # max_tokens. Retrying the same request verbatim won't help (the LLM
                 # client already did); feed the error back so the model can adapt.
                 # Errors with no status (server unreachable, interrupt) still raise.
-                if api_recoveries >= MAX_API_RECOVERIES or not isinstance(
-                    getattr(exc, "status_code", None), int
-                ):
+                if not isinstance(getattr(exc, "status_code", None), int):
+                    # No status code: the server never answered. Usually it died —
+                    # OOM-killed llama-servers used to brick their tier for the rest of
+                    # the session, with every later request failing on a connection
+                    # error the user could not interpret. Restart once and retry the
+                    # step (nothing was appended for the failed call, so this is safe).
+                    if server_recoveries < MAX_SERVER_RECOVERIES and (
+                        self.core.models.handle_connection_error(self.tier, exc)
+                    ):
+                        server_recoveries += 1
+                        self._emit(
+                            f"[yellow]{self._prefix}⎿ Model server restarted — retrying "
+                            "the request.[/yellow]"
+                        )
+                        continue
+                    raise
+                if api_recoveries >= MAX_API_RECOVERIES:
                     raise
                 api_recoveries += 1
                 err = str(exc)
@@ -554,10 +609,14 @@ class AgentRunner:
                     )
                     continue
                 thinking = reasoning_content_of(message) or think_text or ""
-                clean_content = (
-                    "(The model produced no answer"
-                    + (f". Its last thinking was:\n{thinking[-500:]}" if thinking else ".)")
-                )
+                if self._is_sub:
+                    # The parent can act on what the worker DID; it cannot act on silence.
+                    clean_content = self._partial("[no answer produced]")
+                else:
+                    clean_content = (
+                        "(The model produced no answer"
+                        + (f". Its last thinking was:\n{thinking[-500:]}" if thinking else ".)")
+                    )
 
             if clean_content:
                 if self._is_sub:
@@ -572,16 +631,32 @@ class AgentRunner:
                 else:
                     console.print(clean_content, markup=False, highlight=False)
                 final_text = clean_content
+                self.final_text = clean_content
 
             if not tool_calls:
                 return final_text
 
             _close_line()
-            for tc in tool_calls:
+            for index, tc in enumerate(tool_calls):
+                if self.core.cancel.is_set():
+                    # Answer the calls we will not run, so the conversation stays
+                    # structurally valid for whatever happens next.
+                    for pending in tool_calls[index:]:
+                        self.messages.append({
+                            "role": "tool", "tool_call_id": pending.id,
+                            "name": pending.function.name,
+                            "content": "[cancelled by the user before this tool ran]",
+                        })
+                    if self._is_sub:
+                        return self._partial("[cancelled by the user]")
+                    raise KeyboardInterrupt
                 self._run_tool_call(tc)
             self._drain_pending_media()
 
         self._emit(f"[red]{self._prefix}Reached max tool-call steps.[/red]")
+        if self._is_sub:
+            # The parent must not read a partial result as a finished one.
+            return self._partial(f"[incomplete: hit the {max_steps}-step limit]")
         return final_text or "(stopped: reached max steps)"
 
     def _run_tool_call(self, tc: Any) -> None:
@@ -606,7 +681,12 @@ class AgentRunner:
                 )
                 self._emit(f"[dim]{self._prefix}✗ {safe(name)} (not permitted)[/dim]")
             else:
+                self.activity.append(f"{name}({_tool_args(name, args)})")
                 self._emit(f"[dim]{self._prefix}→ {name}({safe(_tool_args(name, args))})[/dim]")
+                if not self._is_sub:
+                    from . import repl as _repl
+
+                    _repl.turn_phase(name)
                 pre = self.core.hooks.run(
                     "PreToolUse", tool_name=name, payload={"tool": name, "args": args}
                 )
@@ -728,6 +808,11 @@ class Agent:
         # Shared across runners: serializes console/prompt I/O when sub-agents
         # run in parallel, and tracks the current runner per thread (for depth).
         self.io_lock = threading.RLock()
+        # Set when the user interrupts: sub-agent runners check it between steps and
+        # before each tool call, so Esc stops a fan-out instead of waiting minutes for
+        # every worker to finish (the async exception only ever reached the parent).
+        self.cancel = threading.Event()
+        self._sub_threads: set[threading.Thread] = set()
         self._tls = threading.local()
         self.permissions.io_lock = self.io_lock
 
@@ -757,6 +842,20 @@ class Agent:
     def refresh_system(self) -> None:
         """Rewrite the live system prompt to reflect current plan/effort/etc."""
         self.main.messages[0] = {"role": "system", "content": self._system()}
+
+    def request_cancel(self) -> None:
+        """Stop every runner as soon as it reaches a safe point, and nudge the
+        sub-agent threads so a blocked one unwinds too."""
+        self.cancel.set()
+        import ctypes
+
+        with self.io_lock:
+            threads = list(self._sub_threads)
+        for thread in threads:
+            if thread.ident is not None and thread.is_alive():
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_long(thread.ident), ctypes.py_object(KeyboardInterrupt)
+                )
 
     def step_scale(self) -> float:
         return EFFORT_PROFILES[self.config.effort]["step_scale"]
@@ -1049,6 +1148,7 @@ class Agent:
 
     # -- turns -----------------------------------------------------------
     def run_turn(self, user_input: str | list) -> str:
+        self.cancel.clear()  # a cancellation belongs to the turn it interrupted
         self.maybe_compact()
         text = _content_text(user_input)
         submit = self.hooks.run("UserPromptSubmit", payload={"prompt": text})
@@ -1191,11 +1291,34 @@ class Agent:
             )
             return index, res
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(work, i, spec) for i, spec in enumerate(tasks)]
-            for fut in concurrent.futures.as_completed(futures):
-                i, res = fut.result()
+        # Explicit pool rather than `with`: the context manager joins every worker on
+        # exit, so an interrupt had to wait out the slowest sub-agent — minutes on a
+        # local model, and after exit killed the servers the workers ground through
+        # connection-refused retries (the Ctrl-C hang).
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        futures = [pool.submit(work, i, spec) for i, spec in enumerate(tasks)]
+        try:
+            concurrent.futures.wait(futures)
+        except KeyboardInterrupt:
+            self.request_cancel()
+            concurrent.futures.wait(futures, timeout=8)
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        for i, fut in enumerate(futures):
+            if not fut.done():
+                results[i] = "[cancelled before this sub-agent finished]"
+                continue
+            try:
+                _, res = fut.result()
                 results[i] = res
+            except concurrent.futures.CancelledError:
+                results[i] = "[cancelled before this sub-agent started]"
+            except Exception as exc:
+                # One sub-agent failing used to raise out of the collection loop and
+                # throw away every other agent's completed work.
+                results[i] = f"[error] this sub-agent failed: {type(exc).__name__}: {exc}"
 
         blocks = []
         for i, spec in enumerate(tasks):
@@ -1211,15 +1334,41 @@ class Agent:
         if agent and adef is None:
             return f"Error: no named agent '{agent}'. Available: {', '.join(d.name for d in self.agentdefs.all()) or '(none)'}"
 
+        allowed = adef.tools if adef is not None else None
+        if adef is not None and adef.tools:
+            # A `tools:` list naming only tools that don't exist leaves the sub-agent
+            # with NO tools, and it then answers from imagination with no way to gather
+            # a single fact. Say so instead.
+            unknown = adef.unknown_tools(set(self.registry.names()))
+            if unknown and len(unknown) == len(adef.tools):
+                return (
+                    f"Error: agent '{adef.name}' whitelists only unknown tools "
+                    f"({', '.join(unknown)}), so it would run with no tools at all. "
+                    "Fix its 'tools:' frontmatter."
+                )
+            if unknown:
+                allowed = [t for t in adef.tools if t not in unknown]
+                with self.io_lock:
+                    self.console.print(
+                        f"[yellow](agent '{safe(adef.name)}': ignoring unknown tools: "
+                        f"{safe(', '.join(unknown))})[/yellow]"
+                    )
+
         chosen = tier or (adef.tier if adef and adef.tier else None) or self.router.choose_tier(task)
         if not self.models.has_tier(chosen):
             chosen = self.models.default_tier()
+        # Sub-agents get the project/user memory too: standing rules ("always work on a
+        # branch") and project conventions applied to the main agent but not to the
+        # worker actually making the edits.
+        memory = _load_memory_for_subagent(self.config, self.workspace)
         if adef is not None:
-            system = build_named_subagent_prompt(adef, self.skills, self.workspace, chosen)
-            allowed = adef.tools
+            system = build_named_subagent_prompt(
+                adef, self.skills, self.workspace, chosen, memory=memory
+            )
         else:
-            system = build_subagent_prompt(self.config, self.skills, self.workspace, chosen)
-            allowed = None
+            system = build_subagent_prompt(
+                self.config, self.skills, self.workspace, chosen, memory=memory
+            )
 
         indent = "  " * (depth - 1)
         who = f" {tag}" if tag else ""
@@ -1241,10 +1390,19 @@ class Agent:
         prompt = task
         if context:
             prompt = f"Context from the main agent:\n{context}\n\nYour task:\n{task}"
+        started = time.monotonic()
         result = runner.run(prompt)
+        elapsed = time.monotonic() - started
         with self.io_lock:
-            self.console.print(f"[magenta]{indent}∟ sub-agent{safe(who)} done[/magenta]")
-        return result
+            self.console.print(
+                f"[magenta]{indent}∟ sub-agent{safe(who)} done[/magenta] "
+                f"[dim]({runner.steps_used} steps, {elapsed:.0f}s)[/dim]"
+            )
+        if not result.strip():
+            result = runner._partial("[no report produced]")
+        # Bound what a sub-agent can inject into the parent's context: an unbounded
+        # report can consume the window the parent needs to act on it.
+        return self.registry.ctx.truncate(result, self.config.subagent_result_chars)
 
 
 INTERRUPTED_RESULT = (
@@ -1289,6 +1447,15 @@ def repair_tool_transcript(messages: list[dict[str, Any]]) -> int:
         repaired += len(missing)
         i = j + len(missing)
     return repaired
+
+
+def _load_memory_for_subagent(config: Config, workspace: Path) -> str:
+    from .memory import load_memory
+
+    try:
+        return load_memory(workspace, config.memory_file)
+    except Exception:
+        return ""  # memory is a convenience; never fail a spawn over it
 
 
 def _content_text(content: Any) -> str:

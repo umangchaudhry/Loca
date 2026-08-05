@@ -1,26 +1,48 @@
-"""The managed llama-server command picks up KV-cache quantization + flash attention,
-which is what lets a big model reach a large context window on a memory-bound Mac.
-Servers spawn without blocking (so startup can preload models in the background)
-and only ensure() waits for the model to finish loading."""
+"""Managed llama-server lifecycle: command construction (KV quantization + flash
+attention), non-blocking spawn, crash detection with bounded restart, the memory
+arbiter (evict / shrink / refuse), per-tier logs, the run-file registry, and
+orphan reaping/adoption. No real llama-server is ever started: subprocess.Popen
+and httpx.get are faked."""
 
 import io
+import json
+import time
 from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
 
+import localagent.hardware as hardware
 from localagent import servers
 from localagent.config import Config, ModelSpec
 from localagent.servers import LlamaServerManager
 
+_GB = 1024**3
 
-def _mgr(config):
-    return LlamaServerManager(config, Console(file=io.StringIO(), force_terminal=False))
+
+@pytest.fixture(autouse=True)
+def _roomy_budget(monkeypatch):
+    """Hermetic default: plenty of GPU budget, so only tests that pin a small
+    budget exercise the arbiter's evict/shrink/refuse paths."""
+    monkeypatch.setattr(hardware, "gpu_budget_bytes", lambda total_ram=None: 100 * _GB)
+
+
+def _mgr(config, tmp_path=None):
+    mgr = LlamaServerManager(config, Console(file=io.StringIO(), force_terminal=False))
+    if tmp_path is not None:  # keep logs/run-files out of the real ~/.loca
+        mgr.log_dir = tmp_path / "logs"
+        mgr.run_dir = tmp_path / "run"
+    mgr.restart_backoff = 0.0  # no sleeps in tests
+    return mgr
 
 
 class _FakeProc:
+    _next_pid = 40000
+
     def __init__(self, alive=True):
         self.returncode = None if alive else 1
+        _FakeProc._next_pid += 1
+        self.pid = _FakeProc._next_pid
 
     def poll(self):
         return self.returncode
@@ -34,6 +56,25 @@ class _FakeProc:
     def kill(self):
         self.returncode = -9
 
+
+def _health_ok(monkeypatch):
+    monkeypatch.setattr(
+        servers.httpx, "get", lambda *a, **k: SimpleNamespace(status_code=200)
+    )
+
+
+def _fixed_budget(monkeypatch, budget):
+    monkeypatch.setattr(hardware, "gpu_budget_bytes", lambda total_ram=None: budget)
+
+
+def _spec(tmp_path, name="m.gguf", ctx=0, port=0, size=1):
+    gguf = tmp_path / name
+    if not gguf.exists():
+        gguf.write_bytes(b"x" * size)
+    return ModelSpec(gguf=str(gguf), ctx=ctx, port=port)
+
+
+# -- command construction ---------------------------------------------------
 
 def test_build_command_quantizes_kv_and_enables_flash_attn(tmp_path):
     cmd = _mgr(Config()).build_command(  # defaults: kv_cache_type=q8_0, flash_attn=auto
@@ -55,27 +96,29 @@ def test_build_command_f16_cache_skips_quant_and_flash_attn(tmp_path):
     assert "-fa" not in cmd
 
 
-def test_build_command_flash_attn_can_be_forced_off(tmp_path):
-    cmd = _mgr(Config(kv_cache_type="q8_0", flash_attn="off")).build_command(
-        ModelSpec(gguf=str(tmp_path / "m.gguf")), 9999
+def test_build_command_flash_attn_off_forces_f16_cache(tmp_path):
+    # llama.cpp refuses a quantized KV cache without flash attention — that pair
+    # would build a command that never starts. Honor flash_attn=off, drop the quant.
+    out = io.StringIO()
+    mgr = LlamaServerManager(
+        Config(kv_cache_type="q8_0", flash_attn="off"),
+        Console(file=out, force_terminal=False),
     )
-    assert "-ctk" in cmd  # cache still quantized
+    cmd = mgr.build_command(ModelSpec(gguf=str(tmp_path / "m.gguf")), 9999)
+    assert "-ctk" not in cmd and "-ctv" not in cmd  # quantization dropped
     fa = cmd.index("-fa")
-    assert cmd[fa + 1] == "off"
+    assert cmd[fa + 1] == "off"  # the user's explicit choice is kept
+    assert "f16" in out.getvalue()  # and the fallback is announced
 
 
-def _spec(tmp_path):
-    gguf = tmp_path / "m.gguf"
-    gguf.write_bytes(b"x")
-    return ModelSpec(gguf=str(gguf))
-
+# -- spawn / ensure ----------------------------------------------------------
 
 def test_start_spawns_without_waiting_and_is_idempotent(tmp_path, monkeypatch):
     proc = _FakeProc()
     monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: proc)
     health_polls = []
     monkeypatch.setattr(servers.httpx, "get", lambda *a, **k: health_polls.append(1))
-    mgr = _mgr(Config())
+    mgr = _mgr(Config(), tmp_path)
 
     server = mgr.start("large", _spec(tmp_path))
 
@@ -87,8 +130,8 @@ def test_start_spawns_without_waiting_and_is_idempotent(tmp_path, monkeypatch):
 
 def test_ensure_waits_for_health_then_marks_ready(tmp_path, monkeypatch):
     monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
-    monkeypatch.setattr(servers.httpx, "get", lambda *a, **k: SimpleNamespace(status_code=200))
-    mgr = _mgr(Config())
+    _health_ok(monkeypatch)
+    mgr = _mgr(Config(), tmp_path)
     spec = _spec(tmp_path)
 
     base_url = mgr.ensure("large", spec)
@@ -97,18 +140,345 @@ def test_ensure_waits_for_health_then_marks_ready(tmp_path, monkeypatch):
     assert server.ready.is_set()
     assert base_url == server.base_url
     assert "still loading" not in mgr.describe()
+    assert mgr.resident_tiers() == ["large"]
 
 
-def test_ensure_drops_dead_server_so_a_retry_respawns(tmp_path, monkeypatch):
+def test_ensure_respawns_a_server_that_died_before_ready(tmp_path, monkeypatch):
+    # e.g. the startup preload's process was killed while the model loaded:
+    # ensure() must respawn instead of reusing (or forever fearing) the corpse.
     procs = [_FakeProc(alive=False), _FakeProc()]
     monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: procs.pop(0))
-    monkeypatch.setattr(servers.httpx, "get", lambda *a, **k: SimpleNamespace(status_code=200))
-    mgr = _mgr(Config())
+    _health_ok(monkeypatch)
+    mgr = _mgr(Config(), tmp_path)
     spec = _spec(tmp_path)
 
-    mgr.start("large", spec)  # e.g. the startup preload; the process dies
-    with pytest.raises(RuntimeError, match="exited"):
-        mgr.ensure("large", spec)
-
-    assert mgr.ensure("large", spec)  # respawns instead of reusing the corpse
+    mgr.start("large", spec)  # the preload; this process is already dead
+    assert mgr.ensure("large", spec)  # respawns transparently
     assert not procs  # both fake processes were consumed
+
+
+def test_death_during_load_raises_with_log_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc(alive=False))
+    _health_ok(monkeypatch)
+    mgr = _mgr(Config(), tmp_path)
+
+    with pytest.raises(RuntimeError, match="exited") as exc:
+        mgr.ensure("large", _spec(tmp_path))
+    # the error carries the per-tier log tail, whose first lines are the command
+    assert "last lines of" in str(exc.value)
+    assert "-m" in str(exc.value)
+
+
+# -- crash detection + bounded restart ----------------------------------------
+
+def test_restart_after_post_ready_death_gets_new_port_and_counts(tmp_path, monkeypatch):
+    ports = iter(range(9101, 9199))
+    monkeypatch.setattr(servers, "_free_port", lambda: next(ports))
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    mgr = _mgr(Config(), tmp_path)
+    spec = _spec(tmp_path)
+
+    url1 = mgr.ensure("large", spec)
+    mgr._servers["large"].proc.returncode = -9  # OOM-killed after becoming ready
+
+    url2 = mgr.ensure("large", spec)  # detected on the fast path, restarted
+
+    assert url2 != url1  # the respawn lands on a new port
+    assert mgr.restarts("large") == 1
+    assert mgr.resident_tiers() == ["large"]
+
+
+def test_crash_loop_gives_up_with_teaching_message(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    mgr = _mgr(Config(), tmp_path)
+    spec = _spec(tmp_path)
+
+    mgr.ensure("large", spec)
+    for _ in range(2):  # two crashes -> two successful restarts
+        mgr._servers["large"].proc.returncode = -9
+        mgr.ensure("large", spec)
+    mgr._servers["large"].proc.returncode = -9  # third crash inside the window
+
+    with pytest.raises(RuntimeError, match="running out of memory") as exc:
+        mgr.ensure("large", spec)
+    assert "ctx" in str(exc.value)  # names the fix, not just the failure
+    assert mgr.restarts("large") == 2
+
+
+def test_client_rebuilds_when_the_server_moved_ports(tmp_path, monkeypatch):
+    """ModelRegistry.client() must not trust its cache for gguf tiers: after a
+    respawn the base_url changes, and the cached client points at the corpse."""
+    from localagent.llm import ModelRegistry
+
+    ports = iter(range(9301, 9399))
+    monkeypatch.setattr(servers, "_free_port", lambda: next(ports))
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    spec = _spec(tmp_path)
+    reg = ModelRegistry(Config(models={"large": spec}, default_tier="large"))
+    reg.server_manager = _mgr(Config(), tmp_path)
+
+    first = reg.client("large")
+    assert first is reg.client("large")  # alive server: the client is reused
+
+    reg.server_manager._servers["large"].proc.returncode = -9  # dies
+    second = reg.client("large")
+    assert second is not first
+    assert second.base_url != first.base_url
+
+
+# -- the memory arbiter --------------------------------------------------------
+
+def test_arbiter_evicts_idle_non_default_tier_lru(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    _fixed_budget(monkeypatch, 4 * _GB)  # fits one ~3.6GB server, not two
+    mgr = _mgr(Config(default_tier="large"), tmp_path)
+
+    mgr.ensure("small", _spec(tmp_path, "small.gguf", ctx=8192))
+    mgr._servers["small"].last_used = time.monotonic() - 120  # idle > 60s
+
+    mgr.start("vision", _spec(tmp_path, "vl.gguf", ctx=8192))
+
+    assert "small" not in mgr._servers  # evicted (LRU, idle, non-default)
+    assert "vision" in mgr._servers
+
+
+def test_arbiter_does_not_evict_a_busy_tier(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    _fixed_budget(monkeypatch, 4 * _GB)
+    mgr = _mgr(Config(default_tier="large"), tmp_path)
+
+    mgr.ensure("small", _spec(tmp_path, "small.gguf", ctx=8192))
+    mgr.mark_used("small")  # in active use: not an eviction candidate
+
+    with pytest.raises(RuntimeError, match="small"):
+        mgr.start("vision", _spec(tmp_path, "vl.gguf", ctx=65536))
+    assert "small" in mgr._servers
+
+
+def test_arbiter_shrinks_incoming_ctx_to_fit(tmp_path, monkeypatch):
+    cmds = []
+
+    def popen(cmd, **k):
+        cmds.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(servers.subprocess, "Popen", popen)
+    _health_ok(monkeypatch)
+    _fixed_budget(monkeypatch, 8 * _GB)
+    mgr = _mgr(Config(default_tier="large"), tmp_path)
+
+    mgr.ensure("large", _spec(tmp_path, "big.gguf", ctx=8192))  # default: resident
+    incoming = _spec(tmp_path, "small.gguf", ctx=65536)
+    mgr.start("small", incoming)
+
+    got = mgr._servers["small"]
+    assert 8192 <= got.effective_ctx < 65536  # reduced to what fits
+    assert got.effective_ctx % 4096 == 0
+    c = cmds[-1].index("-c")
+    assert cmds[-1][c + 1] == str(got.effective_ctx)  # the server gets the truth
+    assert incoming.ctx == 65536  # the registry's spec was NOT mutated
+
+
+def test_arbiter_refuses_below_minimum_ctx(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    _fixed_budget(monkeypatch, 7 * _GB)  # resident 3.8GB + buffers leave < 8k ctx
+    mgr = _mgr(Config(default_tier="large"), tmp_path)
+
+    mgr.ensure("large", _spec(tmp_path, "big.gguf", ctx=8192))
+
+    with pytest.raises(RuntimeError, match="large") as exc:
+        mgr.start("small", _spec(tmp_path, "small.gguf", ctx=65536))
+    assert "GB" in str(exc.value)  # names the shortfall
+    assert "ctx" in str(exc.value)  # and the fix
+
+
+def test_arbiter_default_tier_always_loads(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    _fixed_budget(monkeypatch, 1)  # nothing "fits"
+    mgr = _mgr(Config(default_tier="large"), tmp_path)
+
+    server = mgr.start("large", _spec(tmp_path, "big.gguf", ctx=65536))
+
+    assert server.effective_ctx == 65536  # full ctx, no shrink, no refusal
+
+
+# -- fixed ports ---------------------------------------------------------------
+
+def _fake_http(monkeypatch, model_path="", healthy=True):
+    def get(url, timeout=None):
+        if url.endswith("/health"):
+            return SimpleNamespace(status_code=200 if healthy else 503)
+        if url.endswith("/props"):
+            return SimpleNamespace(status_code=200, json=lambda: {"model_path": model_path})
+        return SimpleNamespace(status_code=404)
+
+    monkeypatch.setattr(servers.httpx, "get", get)
+
+
+def test_fixed_port_adopts_matching_server(tmp_path, monkeypatch):
+    spec = _spec(tmp_path, ctx=8192, port=7777)
+    _fake_http(monkeypatch, model_path=spec.gguf)
+    monkeypatch.setattr(
+        servers.subprocess, "Popen",
+        lambda *a, **k: pytest.fail("must not spawn on an occupied port"),
+    )
+    mgr = _mgr(Config(), tmp_path)
+
+    server = mgr.start("large", spec)
+
+    assert server.adopted and not server.owned  # attached, and never killed on exit
+    assert server.ready.is_set()
+    assert server.base_url.endswith(":7777/v1")
+
+
+def test_fixed_port_refuses_a_strangers_model(tmp_path, monkeypatch):
+    spec = _spec(tmp_path, ctx=8192, port=7777)
+    _fake_http(monkeypatch, model_path="/somewhere/else.gguf")
+    mgr = _mgr(Config(), tmp_path)
+
+    with pytest.raises(RuntimeError, match="already serving"):
+        mgr.start("large", spec)
+
+
+# -- logs, run files, diagnostics ------------------------------------------------
+
+def test_spawn_logs_command_and_rotates(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    mgr = _mgr(Config(), tmp_path)
+    spec = _spec(tmp_path)
+
+    mgr.ensure("large", spec)
+    log = tmp_path / "logs" / "large.log"
+    assert log.is_file()
+    assert spec.gguf in log.read_text()  # first lines = the exact command
+
+    mgr.stop("large")
+    mgr.ensure("large", spec)
+    assert (tmp_path / "logs" / "large.log.1").is_file()  # one generation kept
+
+
+def test_run_file_written_on_spawn_and_removed_on_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    mgr = _mgr(Config(), tmp_path)
+
+    mgr.ensure("large", _spec(tmp_path))
+    server = mgr._servers["large"]
+    run_file = tmp_path / "run" / f"{server.port}.json"
+    info = json.loads(run_file.read_text())
+    assert info["tier"] == "large" and info["pid"] == server.pid
+    assert info["gguf"].endswith("m.gguf")
+
+    mgr.stop_all()
+    assert not run_file.exists()
+
+
+def test_diagnostics_reports_state_and_dead_server_log_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    mgr = _mgr(Config(), tmp_path)
+    mgr.ensure("large", _spec(tmp_path))
+
+    report = mgr.diagnostics()
+    assert "GPU budget" in report
+    assert "large" in report and "ready" in report and "restarts 0" in report
+
+    mgr._servers["large"].proc.returncode = -9
+    report = mgr.diagnostics()
+    assert "DEAD" in report
+    assert "large.log" in report  # points at (and quotes) the log
+
+
+# -- orphan reaping / adoption ----------------------------------------------------
+
+def _run_file(mgr, port, **overrides):
+    mgr.run_dir.mkdir(parents=True, exist_ok=True)
+    info = {
+        "pid": 12345, "port": port, "tier": "large", "gguf": "/x/m.gguf",
+        "ctx": 8192, "owner": 99999, "started": time.time(),
+    }
+    info.update(overrides)
+    (mgr.run_dir / f"{port}.json").write_text(json.dumps(info))
+    return mgr.run_dir / f"{port}.json"
+
+
+def test_reap_deletes_stale_run_files(tmp_path, monkeypatch):
+    mgr = _mgr(Config(), tmp_path)
+    monkeypatch.setattr(servers, "_pid_alive", lambda pid: False)
+    f = _run_file(mgr, 9001)
+    (mgr.run_dir / "garbage.json").write_text("not json")
+
+    assert mgr.reap_or_adopt() == []
+    assert not f.exists()
+    assert not (mgr.run_dir / "garbage.json").exists()
+
+
+def test_reap_leaves_recycled_pids_alone(tmp_path, monkeypatch):
+    mgr = _mgr(Config(), tmp_path)
+    monkeypatch.setattr(servers, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(mgr, "_process_command", lambda pid: "/usr/bin/python other.py")
+    killed = []
+    monkeypatch.setattr(servers.os, "kill", lambda pid, sig: killed.append(pid))
+    f = _run_file(mgr, 9002)
+
+    mgr.reap_or_adopt()
+
+    assert not f.exists()  # forgotten
+    assert killed == []  # but the innocent process was not touched
+
+
+def test_reap_kills_ownerless_orphan(tmp_path, monkeypatch):
+    mgr = _mgr(Config(), tmp_path)
+    monkeypatch.setattr(servers, "_pid_alive", lambda pid: pid == 12345)  # owner dead
+    monkeypatch.setattr(mgr, "_process_command", lambda pid: "llama-server -m /x/m.gguf")
+    monkeypatch.setattr(mgr, "_healthy", lambda port: False)  # still loading / wedged
+    killed = []
+    monkeypatch.setattr(servers.os, "kill", lambda pid, sig: killed.append(pid))
+    f = _run_file(mgr, 9003)
+
+    mgr.reap_or_adopt()
+
+    assert killed == [12345]
+    assert not f.exists()
+
+
+def test_reap_adopts_healthy_server_for_a_configured_tier(tmp_path, monkeypatch):
+    spec = _spec(tmp_path, "big.gguf", ctx=8192)
+    mgr = _mgr(Config(models={"large": spec}, default_tier="large"), tmp_path)
+    monkeypatch.setattr(servers, "_pid_alive", lambda pid: pid == 12345)  # owner dead
+    monkeypatch.setattr(mgr, "_process_command", lambda pid: f"llama-server -m {spec.gguf}")
+    monkeypatch.setattr(mgr, "_healthy", lambda port: True)
+    monkeypatch.setattr(mgr, "_props", lambda port: {"model_path": spec.gguf})
+    _run_file(mgr, 9004, gguf=spec.gguf)
+
+    assert mgr.reap_or_adopt() == ["large"]
+
+    server = mgr._servers["large"]
+    assert server.ready.is_set() and server.adopted
+    assert server.owned  # its owner is gone: we take responsibility for it
+    assert server.base_url.endswith(":9004/v1")
+    assert mgr.resident_tiers() == ["large"]
+
+
+def test_reap_never_kills_a_living_owners_server(tmp_path, monkeypatch):
+    mgr = _mgr(Config(), tmp_path)  # no tiers configured -> nothing to adopt
+    monkeypatch.setattr(servers, "_pid_alive", lambda pid: True)  # owner alive too
+    monkeypatch.setattr(mgr, "_process_command", lambda pid: "llama-server -m /x/m.gguf")
+    monkeypatch.setattr(mgr, "_healthy", lambda port: True)
+    monkeypatch.setattr(mgr, "_props", lambda port: {"model_path": "/x/m.gguf"})
+    killed = []
+    monkeypatch.setattr(servers.os, "kill", lambda pid, sig: killed.append(pid))
+    f = _run_file(mgr, 9005)
+
+    mgr.reap_or_adopt()
+
+    assert killed == []
+    assert f.exists()  # still that instance's server; its file stays
