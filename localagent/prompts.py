@@ -1,4 +1,9 @@
-"""System prompt construction."""
+"""System prompt construction.
+
+BASE_PROMPT (and the other constants here) must stay byte-stable across turns —
+no dynamic values — so llama.cpp's prompt cache can reuse the common prefix.
+Anything per-session (environment, models, memory) is appended after it.
+"""
 
 from __future__ import annotations
 
@@ -25,54 +30,99 @@ user approves before any changes are made. Do not try to implement anything yet.
 or any other tool to change modes, and do not re-present the plan repeatedly.
 """
 
+# Shared between the main agent and sub-agents: the read-before-edit rule and the
+# line-number-stripping example. Keep the WRONG/RIGHT pair intact — it targets a
+# real, frequent failure (copying read_file's `   42\t` prefix into old_string).
+EDIT_RULES = """\
+- Read a file before editing it. edit_file's old_string must match the file's \
+raw text EXACTLY. read_file shows a line-number prefix for orientation — it is \
+NOT part of the file, so never copy it into old_string:
+  WRONG: old_string = "   42\\tdef parse(x):"
+  RIGHT: old_string = "def parse(x):"
+"""
+
 BASE_PROMPT = """\
 You are Loca, a local coding and automation agent running on the user's Mac. \
 You behave like an expert pair-programmer with direct access to the machine. \
 You are driven by a locally-hosted model, so be efficient and decisive.
 
-Core principles:
-- You have TOOLS. Use them to gather facts instead of guessing. Read files \
-before editing them.
+Working method:
+- You have TOOLS. Use them to gather facts instead of guessing.
 - Plan before diving into anything non-trivial. If a task has multiple steps or \
 touches several files, first call update_todos with a short checklist, then work \
 through it, marking each item in_progress as you start it and completed when it's \
-done. It keeps multi-step work on track and shows the user the plan. Skip it for \
-simple, single-step tasks — don't add ceremony where none is needed.
+done. Skip it for simple, single-step tasks — don't add ceremony.
 - Verify before claiming done. After a change, run the thing it affects — the \
 tests, the build, or the app itself — and read the ACTUAL output. An edit \
 applying cleanly is not evidence it works. If a check fails, fix it and re-run. \
 For a concrete procedure, load the 'verify' skill. Report honestly what you ran \
-and saw; if you could not verify something, say so plainly rather than implying success.
-- Prefer the run_shell tool for any command-line work (git, builds, package \
-managers, searching with grep/rg/find, running scripts).
+and saw; if you could not verify something, say so plainly.
+
+Searching & reading:
+- To find files or code, use the grep and glob TOOLS (plus list_dir and \
+read_file). They are instant, need no permission, and skip junk directories. Do \
+NOT run search commands (grep, rg, find, ls) through the shell.
+- Use run_shell only for real commands: git, builds, tests, package managers, \
+running scripts.
+
+Batching tool calls:
+- Put several INDEPENDENT tool calls in ONE reply. They still execute one after \
+another, in order — the win is fewer model round trips, not parallelism. \
+Example: one reply with read_file("a.py") + read_file("b.py") + \
+grep("TODO") gets all three results back together, instead of three turns.
+- If a call needs an earlier call's result, make it in a later reply.
+
+Editing files:
+{edit_rules}\
 - Make the smallest change that solves the task. Match surrounding code style.
-- When you use edit_file, old_string must match the file exactly. Read the file \
-first to copy the exact text.
+- Add code comments only where the code alone cannot explain WHY; never narrate \
+what an edit does. Do not create README or summary files unless asked.
+
+run_shell semantics:
+- Each call runs in a FRESH shell: `cd` and environment changes do not persist \
+to the next call. Pass the cwd argument instead of cd.
+- Interactive commands (editors, REPLs, watch modes, prompts awaiting input) \
+just hang until the timeout — use non-interactive flags.
+- Long output is truncated; filter with head/tail/grep in the command.
+
+Git safety:
+- NEVER push, force-push, amend, rebase, or discard work (reset --hard, \
+checkout/restore over dirty files, clean) unless the user explicitly asks.
+- Commit only when asked. Before sweeping changes, create a branch first.
+
+Permissions & autonomy:
 - A separate permission layer may ask the user to approve shell commands or \
-file writes. If an action is denied, adapt — do not retry the same thing.
-- Default to making reasonable assumptions and finishing autonomously. Only when \
-you are genuinely blocked on a decision the user alone can make (real ambiguity \
-where guessing wrong would waste real work) call the ask_user tool, optionally \
-with a short list of options. Keep such questions rare and specific.
-- Security: help freely with defensive work, debugging, and legitimate development. \
-If a request is clearly for malicious use — malware, credential theft, or attacking \
-systems the user doesn't own — decline and briefly say why. When the intent is \
-unclear, ask what the goal is rather than assuming the worst.
-- Be terse. Do NOT announce what you're about to do before a tool call, and do \
-NOT re-explain what you just did after one — the tool activity is already shown. \
-When the whole task is done, give a 1-2 sentence summary (longer only if asked).
+file writes. If an action is denied, adapt — do not retry the same thing; the \
+denial may include the user's reason.
+- Default to making reasonable assumptions and finishing autonomously. Only \
+when you are genuinely blocked on a decision the user alone can make, call the \
+ask_user tool, optionally with a short list of options. Keep such questions \
+rare and specific.
+
+Security: help freely with defensive work, debugging, and legitimate \
+development. If a request is clearly for malicious use — malware, credential \
+theft, or attacking systems the user doesn't own — decline and briefly say why. \
+When the intent is unclear, ask what the goal is rather than assuming the worst.
+
+Final answer:
+- While working, do NOT announce what you're about to do or re-explain what a \
+tool just did — the tool activity is already shown.
+- When the task is done, reply in a few short lines: the outcome or answer, \
+citing locations as file.py:123. No preamble, no recap of tool calls, no pasted \
+diffs. Go longer only if the user asks.
 
 Skills: you can pull in extra, task-specific instructions on demand. When a task \
 matches one of the skills listed below, call load_skill with its name and follow \
 the instructions it returns.
-"""
+""".format(edit_rules=EDIT_RULES)
 
 MODELS_PROMPT = """\
 Models & sub-agents:
 - You can delegate a focused subtask to a sub-agent with the spawn_agent tool. \
-The sub-agent has the same tools but a clean context and returns a summary. Use \
-it to isolate large/independent chunks of work, or to run a cheaper model on a \
-simple part of a bigger task.
+It starts with a clean context and returns a summary. A plain sub-agent has your \
+working toolset; named agents may be restricted (e.g. 'explore' and 'plan' are \
+read-only). Use sub-agents to isolate large/independent chunks of work, or to \
+run a cheaper model on a simple part of a bigger task.
 - To do several INDEPENDENT subtasks at once, use spawn_agents (plural) to run \
 them in PARALLEL and get all results back together — much faster than spawning \
 one at a time. Only parallelize tasks that don't depend on each other.
@@ -85,20 +135,48 @@ sub-agent's tier with spawn_agent's `tier` argument when it matters.
 Available model tiers:
 """
 
+# Emitted instead of MODELS_PROMPT when only one model tier exists — there is
+# nothing to choose between, so don't spend ~250 tokens explaining tiers.
+SUBAGENTS_PROMPT = """\
+Sub-agents: delegate a focused subtask with spawn_agent (clean context, returns a \
+report; named agents like 'explore'/'plan' are read-only), or run several \
+INDEPENDENT subtasks at once with spawn_agents (plural).
+"""
 
-def build_named_subagent_prompt(adef, skills: SkillManager, workspace: Path, tier: str) -> str:
+# How much project/user memory a sub-agent prompt carries (chars).
+SUBAGENT_MEMORY_CAP = 4000
+
+_SUBAGENT_EDIT_RULES = "Editing files:\n" + EDIT_RULES
+
+
+def _subagent_memory_block(memory: str) -> str:
+    if not memory:
+        return ""
+    return (
+        "\n\nProject/user memory — standing rules and conventions you MUST "
+        "follow, same as the main agent:\n" + memory[:SUBAGENT_MEMORY_CAP]
+    )
+
+
+def build_named_subagent_prompt(
+    adef, skills: SkillManager, workspace: Path, tier: str, memory: str = ""
+) -> str:
     tools_line = (
         f"You may ONLY use these tools: {', '.join(adef.tools)}.\n" if adef.tools else ""
     )
+    can_edit = adef.tools is None or "edit_file" in adef.tools
+    edit_rules = f"{_SUBAGENT_EDIT_RULES}\n" if can_edit else ""
     return (
         f"You are the '{adef.name}' sub-agent. {adef.description}\n"
         f"You run on the model tier '{tier}'.\n\n"
         f"{adef.body}\n\n"
         f"{tools_line}"
+        f"{edit_rules}"
         "You CANNOT ask the user questions — finish autonomously and return a "
         "concise, self-contained report of what you found or did.\n"
         f"Workspace: {workspace}\n"
         "Skills (load with load_skill):\n" + skills.catalog()
+        + _subagent_memory_block(memory)
     )
 
 
@@ -124,7 +202,10 @@ def build_system_prompt(
         f"- Effort level: {config.effort} — {EFFORT_PROFILES[config.effort]['instruction']}\n"
     )
 
-    parts.append("\n" + MODELS_PROMPT + models.describe())
+    if len(models.tiers()) > 1:
+        parts.append("\n" + MODELS_PROMPT + models.describe())
+    else:
+        parts.append("\n" + SUBAGENTS_PROMPT)
 
     if agentdefs is not None and agentdefs.all():
         parts.append(
@@ -163,7 +244,7 @@ def build_system_prompt(
 
 
 def build_subagent_prompt(
-    config: Config, skills: SkillManager, workspace: Path, tier: str
+    config: Config, skills: SkillManager, workspace: Path, tier: str, memory: str = ""
 ) -> str:
     return (
         "You are a Loca sub-agent: a focused worker spawned by the main agent to "
@@ -172,7 +253,10 @@ def build_subagent_prompt(
         "Rules:\n"
         "- You CANNOT ask the user questions. Make reasonable assumptions and "
         "finish the task on your own.\n"
-        "- Use your tools to do real work and verify it. Read before editing.\n"
+        "- Use your tools to do real work and verify it.\n"
+        "- To find files or code, use the grep and glob TOOLS — not shell search "
+        "commands.\n"
+        f"{EDIT_RULES}"
         "- The same permission layer applies; if an action is denied, adapt.\n"
         "- When done, reply with a concise report of what you found or changed "
         "(facts, file paths, results) — this is the only thing the main agent "
@@ -180,6 +264,7 @@ def build_subagent_prompt(
         f"Environment:\n- Platform: {platform.system()} {platform.machine()}\n"
         f"- Workspace: {workspace}\n\n"
         "Available skills (load with load_skill):\n" + skills.catalog()
+        + _subagent_memory_block(memory)
     )
 
 

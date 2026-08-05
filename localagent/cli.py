@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from collections import deque
 from pathlib import Path
 
@@ -86,6 +87,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stream", action="store_true", help="Disable streaming output.")
     p.add_argument("--workspace", help="Directory the agent operates in.")
     p.add_argument("--resume", metavar="NAME", help="Resume a saved session by name.")
+    p.add_argument(
+        "--continue", dest="cont", action="store_true",
+        help="Resume this project's most recent conversation (autosaved every turn).",
+    )
     p.add_argument("-p", "--prompt", help="Run a single prompt non-interactively and exit.")
     p.add_argument("--models-dir", dest="models_dir", help="Folder of local .gguf models.")
     p.add_argument(
@@ -325,14 +330,26 @@ def _slash(agent: Agent, line: str) -> bool:
         except Exception as exc:
             console.print(f"[red]Save failed: {safe(exc)}[/red]")
     elif cmd == "/resume":
-        if not arg:
-            names = sessions.list_sessions()
-            console.print("Saved sessions:\n" + ("\n".join(f"  - {n}" for n in names) or "  (none)"))
-        else:
+        if arg:
             try:
                 console.print(safe(sessions.resume(agent, arg)))
             except Exception as exc:
                 console.print(f"[red]Resume failed: {safe(exc)}[/red]")
+        else:
+            found = sessions.entries(agent.workspace)
+            if not found:
+                console.print("[dim]No saved conversations yet.[/dim]")
+            else:
+                labels = [
+                    f"{e['saved_at'] or '?'} · {e['messages']} msgs · {e['preview']}"
+                    for e in found[:20]
+                ]
+                choice = repl.select(console, "Resume which conversation?", labels)
+                if choice is not None:
+                    try:
+                        console.print(safe(sessions.resume_path(agent, found[choice]["path"])))
+                    except Exception as exc:
+                        console.print(f"[red]Resume failed: {safe(exc)}[/red]")
     elif cmd == "/sessions":
         names = sessions.list_sessions()
         console.print("Saved sessions:\n" + ("\n".join(f"  - {n}" for n in names) or "  (none)"))
@@ -425,6 +442,7 @@ def _interactive(agent: Agent) -> None:
                 console.print("[dim]Bye.[/dim]")
                 return
             continue
+        turn_started = time.monotonic()
         try:
             content, attached = build_turn_content(line, agent.workspace)
             if attached:
@@ -440,11 +458,18 @@ def _interactive(agent: Agent) -> None:
                 pending.extend(turn.queued)
                 draft = turn.draft
             console.print(f"[dim]· {agent.status_line()}[/dim]")
+            # A local turn can take minutes; ring once so the user can look away.
+            if getattr(agent.config, "bell", True) and time.monotonic() - turn_started > 3:
+                console.bell()
         except (repl.ReplExit, KeyboardInterrupt):  # Ctrl-C during a turn quits
             console.print("\n[dim]Bye.[/dim]")
             return
         except Exception as exc:
             console.print(display.err_line(exc))
+        finally:
+            # Snapshot after every turn — including an interrupted or failed one, which
+            # is exactly when the user most wants the conversation back.
+            sessions.autosave(agent)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -516,6 +541,12 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             console.print(f"[red]Resume failed: {safe(exc)}[/red]")
             return 1
+    elif args.cont:
+        message = sessions.load_latest(agent)
+        console.print(
+            safe(message) if message
+            else "[dim]No previous conversation for this folder yet.[/dim]"
+        )
 
     # Resolve the default tier's model now so we fail fast with a friendly message.
     setup_hint = (

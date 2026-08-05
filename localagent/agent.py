@@ -25,6 +25,7 @@ from .config import Config, EFFORT_PROFILES
 from .display import safe
 from .hooks import HookManager
 from .llm import ModelRegistry, reasoning_content_of
+from .mdstream import MarkdownStream
 from .mcp import MCPManager
 from .permissions import PermissionManager
 from .prompts import build_named_subagent_prompt, build_subagent_prompt, build_system_prompt
@@ -276,10 +277,12 @@ class AgentRunner:
         max_steps = max(1, int(round(base * self.core.step_scale())))
         # Stream only the main agent's output; sub-agent output is dimmed/summarized.
         streaming = self.core.config.stream and not self._is_sub
-        # Render the final answer as Markdown (code highlighting, lists, headings).
-        # When doing so we don't print content tokens raw mid-stream — we render the
-        # whole message once at the end; reasoning still streams live (dimmed).
         render_markdown = self.core.config.render_markdown and not self._is_sub
+        # Streaming + Markdown used to be mutually exclusive: the answer was buffered
+        # and printed at the end, so with the shipped defaults nothing but dimmed
+        # reasoning appeared during a 30-second local generation. Now Markdown blocks
+        # are rendered as they complete (mdstream), so both work at once.
+        md = MarkdownStream(console) if (streaming and render_markdown) else None
         stream_content_live = streaming and not render_markdown
         final_text = ""
 
@@ -327,6 +330,16 @@ class AgentRunner:
                     _stopped["v"] = True
                     spinner.stop()
 
+            # Streamed reasoning is printed without a trailing newline, so anything
+            # printed next (a tool line, the answer) used to be glued onto the end of
+            # the model's last thinking line.
+            open_line = {"v": False}
+
+            def _close_line() -> None:
+                if open_line["v"]:
+                    open_line["v"] = False
+                    console.print()
+
             on_text = None
             rf: ReasoningFilter | None = None
             if streaming:
@@ -335,15 +348,21 @@ class AgentRunner:
                 def on_text(delta: str, is_reasoning: bool = False, _rf: ReasoningFilter = rf) -> None:
                     _stop_spinner()  # first token (thinking or output) → drop the spinner
                     if is_reasoning:  # the model's thinking, surfaced separately
-                        if show_reasoning:
+                        if self.core.config.show_reasoning:
                             console.print(delta, end="", style="dim", markup=False, highlight=False)
+                            open_line["v"] = not delta.endswith("\n")
                         return
                     for text, is_reason in _rf.feed(delta):  # also split any inline <think>
                         if is_reason:
-                            if show_reasoning:
+                            if self.core.config.show_reasoning:
                                 console.print(text, end="", style="dim", markup=False, highlight=False)
-                        elif stream_content_live:  # else: rendered as Markdown at the end
+                                open_line["v"] = not text.endswith("\n")
+                        elif md is not None:
+                            _close_line()  # thinking above must not run into the answer
+                            md.feed(text)
+                        elif stream_content_live:
                             console.print(text, end="", markup=False, highlight=False)
+                            open_line["v"] = not text.endswith("\n")
 
             window = self._window()
             # Clamp the cap to what actually fits in the model's context window:
@@ -416,12 +435,19 @@ class AgentRunner:
                     console.print(rc, style="dim", markup=False, highlight=False)
             if streaming and rf is not None:
                 for text, is_reason in rf.flush():
-                    if is_reason and show_reasoning:
+                    if is_reason and self.core.config.show_reasoning:
                         console.print(text, end="", style="dim", markup=False, highlight=False)
-                    elif not is_reason and stream_content_live:
-                        console.print(text, end="", markup=False, highlight=False)
+                        open_line["v"] = not text.endswith("\n")
+                    elif not is_reason:
+                        if md is not None:
+                            _close_line()
+                            md.feed(text)
+                        elif stream_content_live:
+                            console.print(text, end="", markup=False, highlight=False)
+                            open_line["v"] = not text.endswith("\n")
                 if stream_content_live and message.content:
                     console.print()  # newline after the streamed text
+                    open_line["v"] = False
 
             # Keep reasoning out of the stored conversation (saves context).
             clean_content, think_text = strip_reasoning(message.content)
@@ -438,6 +464,8 @@ class AgentRunner:
                     added = len(merged) - len(tool_calls)
                     tool_calls = merged
                     clean_content = strip_tool_call_text(clean_content)
+                    if md is not None:
+                        md.discard()  # it was protocol markup, not an answer
                     if added:
                         self._emit(
                             f"[dim]{self._prefix}(recovered {added} tool call(s) "
@@ -534,9 +562,10 @@ class AgentRunner:
             if clean_content:
                 if self._is_sub:
                     self._emit(f"[dim]{self._prefix}{safe(clean_content)}[/dim]")
+                elif md is not None:
+                    _close_line()
+                    md.finish()  # renders the last block; the rest already appeared
                 elif render_markdown:
-                    if streaming:
-                        console.print()  # close any dangling streamed reasoning line
                     console.print(Markdown(clean_content))
                 elif streaming:
                     pass  # already printed live via on_text
@@ -547,6 +576,7 @@ class AgentRunner:
             if not tool_calls:
                 return final_text
 
+            _close_line()
             for tc in tool_calls:
                 self._run_tool_call(tc)
             self._drain_pending_media()
@@ -576,7 +606,7 @@ class AgentRunner:
                 )
                 self._emit(f"[dim]{self._prefix}✗ {safe(name)} (not permitted)[/dim]")
             else:
-                self._emit(f"[dim]{self._prefix}→ {name}({safe(_brief_args(args))})[/dim]")
+                self._emit(f"[dim]{self._prefix}→ {name}({safe(_tool_args(name, args))})[/dim]")
                 pre = self.core.hooks.run(
                     "PreToolUse", tool_name=name, payload={"tool": name, "args": args}
                 )
@@ -591,6 +621,9 @@ class AgentRunner:
                     )
                     if post.output:
                         result = f"{result}\n\n[PostToolUse hook]\n{post.output}"
+                    # Show the OUTCOME, not just the invocation: watching a weak model
+                    # work is most of what interrupting it early depends on.
+                    self._emit(f"[dim]{self._prefix}  ⎿ {safe(_result_summary(result))}[/dim]")
         except Exception as exc:  # never leave the transcript half-written
             result = f"Error: internal failure running {name}: {type(exc).__name__}: {exc}"
             self._emit(f"[yellow]{self._prefix}⎿ {safe(result)}[/yellow]")
@@ -1324,6 +1357,78 @@ def _render_transcript(messages: list[dict[str, Any]]) -> str:
         else:
             lines.append(f"{role}: {content}")
     return "\n".join(lines)
+
+
+def _tool_args(name: str, args: dict[str, Any]) -> str:
+    """One-line argument display, per tool.
+
+    The generic key=value dump buried the one thing that matters (which file? which
+    command?) behind whatever the model happened to send first."""
+    def take(*keys: str) -> str | None:
+        for key in keys:
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    if name in ("read_file", "read_notebook"):
+        path = take("path")
+        span = ""
+        if args.get("start_line"):
+            span = f":{args['start_line']}" + (f"-{args['end_line']}" if args.get("end_line") else "")
+        return f"{path}{span}" if path else _brief_args(args)
+    if name in ("write_file", "edit_file", "edit_notebook", "make_dir", "delete_path"):
+        path = take("path")
+        if path is None:
+            return _brief_args(args)
+        extra = ""
+        if name == "write_file":
+            extra = f" (+{len(args.get('content') or '')} chars)"
+            if args.get("append"):
+                extra += " append"
+        return f"{path}{extra}"
+    if name == "move_path":
+        return f"{take('src')} → {take('dst')}"
+    if name in ("run_shell", "run_background"):
+        command = (take("command") or "").replace("\n", " ↵ ")
+        return command[:100] + ("…" if len(command) > 100 else "")
+    if name in ("grep", "glob"):
+        pattern = take("pattern") or ""
+        where = take("path", "glob")
+        return f"{pattern!r}" + (f" in {where}" if where else "")
+    if name in ("web_search", "web_fetch", "browser_fetch", "deep_research"):
+        return take("query", "url", "topic") or _brief_args(args)
+    if name in ("spawn_agent", "spawn_agents"):
+        if name == "spawn_agents":
+            tasks = args.get("tasks") or []
+            return f"{len(tasks)} task(s)" if isinstance(tasks, list) else _brief_args(args)
+        agent_name = take("agent")
+        task = (take("task") or "")[:70]
+        return f"{agent_name}: {task}" if agent_name else task
+    return _brief_args(args)
+
+
+def _result_summary(result: str) -> str:
+    """A one-line summary of a tool result, for the ⎿ line under the call."""
+    text = (result or "").strip()
+    if not text:
+        return "(no output)"
+    lines = text.splitlines()
+    if text.startswith("Error") or text.startswith("Blocked") or text.startswith("Denied"):
+        return lines[0][:160]
+    # run_shell results start with "$ cmd" then "(exit code: N)" (see tools/shell.py).
+    exit_code = None
+    for line in lines[:3]:
+        if line.startswith("(exit code:"):
+            exit_code = line[len("(exit code:"):].strip(" )")
+            break
+    if exit_code is not None:
+        body = [ln for ln in lines if ln and not ln.startswith(("$ ", "(exit code:", "--- std"))]
+        head = body[0][:100] if body else "(no output)"
+        return f"exit {exit_code} · {len(body)} line(s) · {head}"
+    if len(lines) == 1:
+        return lines[0][:160]
+    return f"{len(lines)} line(s) · {lines[0][:100]}"
 
 
 def _brief_args(args: dict[str, Any]) -> str:

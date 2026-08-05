@@ -46,6 +46,29 @@ def test_changelog_skill_ships_a_runnable_helper():
     assert "## Changes" in proc.stdout
 
 
+def test_new_builtin_skills_load():
+    mgr = SkillManager([BUILTIN_SKILLS])
+    for name in ("debug", "test-writing", "refactor-simplify"):
+        s = mgr.get(name)
+        assert s is not None, name
+        assert len(s.description) <= 130  # short enough to survive the catalog cap
+        assert "run_shell" in s.body  # concrete steps use real tool names
+
+
+def test_deep_research_guidance_is_conditional_on_toolset():
+    # Read-only agents (explore/plan) can load this skill but lack deep_research,
+    # ask_user, and spawn_agents — the instructions must not assume them.
+    body = SkillManager([BUILTIN_SKILLS]).get("deep-research").body
+    assert "if you have" in body.lower()
+    assert "Otherwise chain" in body  # the web_search + web_fetch fallback
+
+
+def test_code_review_skill_specifies_an_output_format():
+    body = SkillManager([BUILTIN_SKILLS]).get("code-review").body
+    assert "[HIGH]" in body  # one-line-per-finding format with a severity tag
+    assert "Verdict:" in body  # and a closing verdict line
+
+
 # --- discovery layout + invocation (the Agent wires the layers) -------------
 
 def _write_skill(folder: Path, name: str, desc: str, body: str) -> None:

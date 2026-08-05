@@ -148,11 +148,16 @@ def build_session(agent, console, *, input=None, output=None):
         mode = current_mode_label(agent)
         style = _MODE_STYLE.get(mode, "ansiwhite")
         if live_input_active():
-            state = "<ansimagenta>✻ working</ansimagenta> · "
-            hints = "enter queue message · shift+tab cycle · esc interrupt · ctrl-c exit"
+            state = f"<ansimagenta>{working_text()}</ansimagenta> · "
+            hints = "enter queue · shift+tab cycle · esc interrupt · ctrl-c cancel"
         else:
             state = ""
-            hints = "shift+tab cycle · esc interrupt · ctrl-c exit · / commands"
+            # Nothing is running at idle, so "esc interrupt" was advertising a key
+            # that does nothing.
+            hints = "shift+tab cycle · / commands · ctrl-c clear · enter send"
+        notice = getattr(session.loca, "notice", "") if getattr(session, "loca", None) else ""
+        if notice:
+            hints = f"{notice} · {hints}"
         try:
             from prompt_toolkit.application.current import get_app
 
@@ -203,9 +208,43 @@ def build_session(agent, console, *, input=None, output=None):
         cycle_mode(agent)
         event.app.invalidate()
 
+    @turn_kb.add("c-c", eager=True)  # eager: beat prompt_toolkit's default (exit)
+    def _(event):
+        # Ctrl-C is muscle memory for "stop this", and it used to quit Loca outright,
+        # destroying an unsaved conversation. First press cancels the turn; a second
+        # press within DOUBLE_TAP_SECONDS exits.
+        ctrl = _ACTIVE
+        if not isinstance(ctrl, _LiveTurn):
+            return
+        now = time.monotonic()
+        if now - ctrl.last_ctrl_c < DOUBLE_TAP_SECONDS:
+            ctrl.exit_requested = True
+            event.app.exit()
+            return
+        ctrl.last_ctrl_c = now
+        ctrl.interrupt(hint="ctrl-c again to quit Loca")
+
     @turn_kb.add("c-d")
     def _(event):
         pass
+
+    @kb.add("c-c", eager=True)
+    def _(event):
+        # At idle: clear a typed line first (that is what the key means in a shell);
+        # quit only on a second press with nothing to clear.
+        buf = event.current_buffer
+        loca = session.loca
+        if buf.text:
+            buf.reset()
+            loca.notice = ""
+            return
+        now = time.monotonic()
+        if now - getattr(loca, "ctrl_c_at", 0.0) < DOUBLE_TAP_SECONDS:
+            event.app.exit(exception=KeyboardInterrupt())
+            return
+        loca.ctrl_c_at = now
+        loca.notice = "ctrl-c again to quit"
+        event.app.invalidate()
 
     # Blend into the terminal instead of prompt_toolkit's default grey blocks:
     # transparent backgrounds everywhere, dim meta text, and a reverse-video
@@ -234,7 +273,7 @@ def build_session(agent, console, *, input=None, output=None):
     )
     # prompt() kwargs persist on the session, so idle and turn prompts must
     # each re-pass their own key bindings every call; stash both sets here.
-    session.loca = SimpleNamespace(idle_kb=kb, turn_kb=turn_kb)
+    session.loca = SimpleNamespace(idle_kb=kb, turn_kb=turn_kb, notice="", ctrl_c_at=0.0)
     return session
 
 
@@ -449,6 +488,45 @@ def run_turn_interruptible(run_fn, console) -> str:
 
 TURN_PLACEHOLDER = "✻ working — type here to queue the next message"
 
+# How long a second Ctrl-C still counts as "I meant it" (quit rather than cancel).
+DOUBLE_TAP_SECONDS = 2.0
+
+
+# Live state of the running turn, rendered into the toolbar twice a second. Plain
+# attribute writes from the worker thread: the GIL makes them atomic, and a stale
+# read is worth less than a lock on the hot path.
+TURN = SimpleNamespace(started=0.0, phase="", tokens=0)
+
+
+def turn_begin() -> None:
+    TURN.started = time.monotonic()
+    TURN.phase = "thinking"
+    TURN.tokens = 0
+
+
+def turn_phase(phase: str) -> None:
+    TURN.phase = phase
+
+
+def turn_tokens(delta: int) -> None:
+    TURN.tokens += max(0, delta)
+
+
+def working_text(turn=TURN, now: float | None = None) -> str:
+    """"✻ thinking · 12s · 21 tok/s" — the answer to "is it alive?".
+
+    Local models take tens of seconds per response, and the Rich spinner is
+    unreachable while the live input area owns the screen, so without this the
+    terminal simply looks frozen."""
+    if not turn.started:
+        return "✻ working"
+    elapsed = max(0.0, (now if now is not None else time.monotonic()) - turn.started)
+    parts = [f"✻ {turn.phase or 'working'}", f"{int(elapsed)}s"]
+    if turn.tokens:
+        parts.append(f"{turn.tokens} tok")
+        parts.append(f"{turn.tokens / max(elapsed, 0.5):.0f} tok/s")
+    return " · ".join(parts)
+
 _TURN_DONE = "__loca_turn_done__"
 _TURN_SUSPEND = "__loca_turn_suspend__"
 
@@ -535,6 +613,8 @@ class _LiveTurn:
         self.done = threading.Event()
         self.abandoned = False  # main thread left (Ctrl-C) — stop waiting on it
         self.interrupted = False
+        self.exit_requested = False  # ctrl-c pressed twice: quit after this turn
+        self.last_ctrl_c = 0.0
         self.worker: threading.Thread | None = None
         self._suspend_lock = threading.Lock()  # serialize concurrent pause()rs
         self._suspend_req = threading.Event()
@@ -602,9 +682,24 @@ class _LiveTurn:
         except Exception:
             pass
 
-    def interrupt(self) -> None:
-        """Esc: stop the turn but keep the session (called from a key binding)."""
-        if self.interrupted or self.worker is None or not self.worker.is_alive():
+    def interrupt(self, hint: str = "esc again to force") -> None:
+        """Stop the turn but keep the session (called from a key binding).
+
+        A worker blocked reading the model socket cannot see an async exception until
+        the next token arrives, so a second press escalates: the in-flight HTTP
+        response is closed, which unblocks the read immediately."""
+        if self.worker is None or not self.worker.is_alive():
+            return
+        if self.interrupted:  # second press: stop waiting politely
+            from . import streams
+
+            closed = streams.cancel_all()
+            self.console.print(
+                f"[yellow]⎿ Forcing the model request to stop ({closed} closed)…[/yellow]"
+                if closed
+                else "[yellow]⎿ Still stopping…[/yellow]"
+            )
+            self._raise_in_worker()
             return
         self.interrupted = True
         if self.queued:
@@ -613,7 +708,7 @@ class _LiveTurn:
                 style="dim", markup=False, highlight=False,
             )
             self.queued.clear()
-        self.console.print("[yellow]⎿ Interrupting…[/yellow]")
+        self.console.print(f"[yellow]⎿ Interrupting… ({hint})[/yellow]")
         self._raise_in_worker()
 
     def _raise_in_worker(self) -> None:
@@ -643,7 +738,12 @@ class _LiveTurn:
                 break
             try:
                 self._prompt_once()
-            except KeyboardInterrupt:  # Ctrl-C
+            except KeyboardInterrupt:  # a raw Ctrl-C that reached the prompt app
+                self.abandoned = True
+                self._main_ack.set()
+                self._raise_in_worker()
+                raise ReplExit()
+            if self.exit_requested:  # ctrl-c twice
                 self.abandoned = True
                 self._main_ack.set()
                 self._raise_in_worker()
@@ -662,6 +762,7 @@ class _LiveTurn:
                 placeholder=[("class:placeholder", TURN_PLACEHOLDER)],
                 key_bindings=loca.turn_kb,
                 default=self.draft,
+                refresh_interval=0.5,  # so the toolbar's clock actually moves
             )
         finally:
             self.session.app.erase_when_done = False
@@ -682,6 +783,7 @@ def run_turn_live(session, run_fn, console) -> _LiveTurn | None:
 
     proxy = StdoutProxy(raw=True)
     writer = _CompleteLineWriter(proxy)
+    turn_begin()
     ctrl = _LiveTurn(session, console)
     old_out, old_err = sys.stdout, sys.stderr
     _ACTIVE = ctrl

@@ -18,6 +18,28 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+# Claude Code tool names -> Loca tool names, so an agent file authored for
+# Claude Code (.claude/agents/*.md) works unchanged. Matched case-insensitively;
+# unknown names pass through untouched (see AgentDef.unknown_tools).
+CLAUDE_TOOL_MAP = {
+    "read": "read_file",
+    "write": "write_file",
+    "edit": "edit_file",
+    "grep": "grep",
+    "glob": "glob",
+    "bash": "run_shell",
+    "webfetch": "web_fetch",
+    "websearch": "web_search",
+    "todowrite": "update_todos",
+    "task": "spawn_agent",
+    "notebookedit": "edit_notebook",
+    "ls": "list_dir",
+}
+
+
+def _normalize_tool(name: str) -> str:
+    return CLAUDE_TOOL_MAP.get(name.lower(), name)
+
 
 @dataclass
 class AgentDef:
@@ -26,6 +48,19 @@ class AgentDef:
     body: str
     tier: str | None = None
     tools: list[str] | None = None  # None => all tools allowed
+
+    def unknown_tools(self, known: "set[str] | list[str]") -> list[str]:
+        """Whitelisted tool names that don't exist in the tool registry.
+
+        The registry intersects the whitelist with its own names, so an unknown
+        name silently vanishes — and an all-unknown list yields an agent with NO
+        tools. Callers should warn on any result, and treat 'every tool unknown'
+        as an error rather than spawning a tool-less agent.
+        """
+        if not self.tools:
+            return []
+        known_set = set(known)
+        return [t for t in self.tools if t not in known_set]
 
 
 def _parse(text: str) -> tuple[dict[str, str], str]:
@@ -60,7 +95,11 @@ class AgentDefManager:
                 name = meta.get("name") or md.stem
                 tools = None
                 if meta.get("tools"):
-                    tools = [t for t in re.split(r"[,\s]+", meta["tools"]) if t]
+                    tools = [
+                        _normalize_tool(t)
+                        for t in re.split(r"[,\s]+", meta["tools"])
+                        if t
+                    ]
                 self._defs[name] = AgentDef(
                     name=name,
                     description=meta.get("description", "(no description)"),
