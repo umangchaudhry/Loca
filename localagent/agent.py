@@ -12,6 +12,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,10 @@ from .agentdefs import AgentDefManager
 from .background import BackgroundManager
 from .commands import CommandManager
 from .config import Config, EFFORT_PROFILES
+from .display import safe
 from .hooks import HookManager
 from .llm import ModelRegistry, reasoning_content_of
+from .mdstream import MarkdownStream
 from .mcp import MCPManager
 from .permissions import PermissionManager
 from .prompts import build_named_subagent_prompt, build_subagent_prompt, build_system_prompt
@@ -41,6 +44,37 @@ from .tools import ToolContext, build_registry
 # (e.g. llama.cpp's 500 when a huge tool call gets truncated mid-JSON).
 MAX_CONTINUATIONS = 3
 MAX_API_RECOVERIES = 2
+# How many times a turn may nudge a model that answered with nothing at all.
+MAX_EMPTY_NUDGES = 1
+# How many times a turn may restart a dead model server and retry the same step.
+MAX_SERVER_RECOVERIES = 1
+
+# Starting guess for characters-per-token, refined per tier from server usage
+# stats (Agent.chars_per_token). Prose runs ~4; code and diffs run denser.
+DEFAULT_CHARS_PER_TOKEN = 4.0
+
+# Mid-turn pruning (see AgentRunner._ensure_room): how many of the most recent tool
+# results are always kept verbatim, the size below which pruning isn't worth it, and
+# the sentinel that marks an already-pruned result.
+PRUNE_KEEP_RECENT_TOOLS = 4
+PRUNE_MIN_CHARS = 500
+PRUNED_PREFIX = "[pruned to save context"
+
+# Compaction asks a small local model to compress the session. A fixed template
+# beats "be concise but complete": weak models fill in headings reliably, and the
+# agent then reads back state it can act on instead of a shapeless paragraph.
+SUMMARY_PROMPT = """\
+You are compressing an AI coding session so the agent can continue with less \
+context. Fill in EXACTLY this template. Keep every heading, write "none" where a \
+section is empty, and add no commentary before or after.
+
+## Goal
+## Decisions made
+## Files read or changed (path — what changed, current state)
+## Key facts (paths, commands, versions, exact error messages)
+## Pending work
+## Next step
+"""
 
 
 class AgentRunner:
@@ -63,6 +97,15 @@ class AgentRunner:
         self.tag = tag  # short id for parallel sub-agents, e.g. "A1"
         self.allowed_tools = allowed_tools  # None => all tools
         self.messages: list[dict[str, Any]] = []
+        # The user message of the turn in flight. Held by identity (not index) so it
+        # survives trimming and mid-turn pruning, and pinned into every window: the
+        # model must never lose the statement of what it is doing.
+        self.turn_user_msg: dict[str, Any] | None = None
+        # What this runner actually did, for the report a cancelled or step-exhausted
+        # sub-agent hands back (an empty result taught the parent nothing).
+        self.activity: list[str] = []
+        self.final_text = ""
+        self.steps_used = 0
         # Media loaded by tools mid-step (e.g. read_file on an image), drained into
         # the conversation after the step's tool calls so message order stays valid.
         self.pending_images: list[dict[str, Any]] = []
@@ -91,38 +134,182 @@ class AgentRunner:
     def reset_system(self, system: str) -> None:
         self.messages = [{"role": "system", "content": system}]
 
+    def _window_budget(self) -> int:
+        """Characters of conversation this tier can take, leaving room to answer.
+
+        Sized off the model's real context window when we know it (85%, so the
+        response and the tool schemas fit); otherwise the configured character
+        budget."""
+        ctx = self.core.models.spec(self.tier).ctx
+        if ctx:
+            return int(ctx * self.core.chars_per_token(self.tier) * 0.85)
+        return max(2000, self.core.config.max_context_chars)
+
+    def _over_budget(self, extra_chars: int) -> bool:
+        """Whether the FULL history (not the trimmed window) still fits.
+
+        Measured against the whole conversation on purpose: ``_window`` always fits
+        by construction, because it drops whole messages. Pruning exists so it does
+        not have to — a stubbed old result keeps the shape of what happened while
+        freeing the bytes."""
+        return _window_chars(self.messages) + extra_chars > self._window_budget()
+
+    def _ensure_room(self, schema_chars: int) -> None:
+        """Make the next request fit, between steps.
+
+        A turn can run 25+ tool calls, each appending a result of up to
+        ``max_output_chars``; trimming the window alone only hides that, because the
+        newest messages are the huge ones. So the oldest tool results are replaced
+        with a one-line stub (the model can re-run the tool), then old images, and
+        only then does the main agent fall back to full summarizing compaction.
+        Pruning edits content in place — ids stay put, so the transcript stays
+        valid — and never runs while a response is being generated."""
+        if not self._over_budget(schema_chars):
+            return
+
+        # Two passes: normally the most recent results are protected, but under real
+        # pressure (the system prompt plus tool schemas are already several thousand
+        # tokens) protecting four fat results would force a lossy summarizing
+        # compaction to reclaim what a stub could. Pruning is recoverable; compaction
+        # is not, so it goes last.
+        pruned = self._prune_tool_results(schema_chars, protect=PRUNE_KEEP_RECENT_TOOLS)
+        if self._over_budget(schema_chars):
+            pruned += self._prune_tool_results(schema_chars, protect=1)
+
+        if self._over_budget(schema_chars):
+            for msg in self.messages[1:]:
+                if msg is self.turn_user_msg or not isinstance(msg.get("content"), list):
+                    continue
+                if any(
+                    isinstance(p, dict) and p.get("type") == "image_url"
+                    for p in msg["content"]
+                ):
+                    msg["content"] = (
+                        "[image pruned to save context — read the file again to look at it]"
+                    )
+                    pruned += 1
+                    if not self._over_budget(schema_chars):
+                        break
+
+        if pruned:
+            self._emit(
+                f"[dim]{self._prefix}(pruned {pruned} older tool result(s) "
+                "to fit the context window)[/dim]"
+            )
+        # Sub-agents prune only: compaction rewrites the main conversation, and a
+        # sub-agent's history is its own business.
+        if not self._is_sub and self._over_budget(schema_chars):
+            self.core.compact()
+
+    def _prune_tool_results(self, schema_chars: int, protect: int) -> int:
+        """Stub out old tool results, oldest first, keeping the newest ``protect``."""
+        positions = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
+        if len(positions) <= protect:
+            return 0
+        pruned = 0
+        for i in positions[:-protect]:
+            msg = self.messages[i]
+            content = msg.get("content") or ""
+            if len(content) < PRUNE_MIN_CHARS or content.startswith(PRUNED_PREFIX):
+                continue
+            msg["content"] = (
+                f"{PRUNED_PREFIX}: {msg.get('name', 'tool')} returned {len(content)} chars. "
+                "Run the tool again if you still need this.]"
+            )
+            pruned += 1
+            if not self._over_budget(schema_chars):
+                break
+        return pruned
+
     def _window(self) -> list[dict[str, Any]]:
+        """The messages to send: system + the largest recent slice that fits.
+
+        Trimmed by CHARACTERS, not message count — a message-count window let one
+        long turn (25 steps × 2 messages, and up to 2× that at max effort) push the
+        user's own request out of the window while the model was still executing it,
+        so the model kept working with no statement of the task. The current turn's
+        user message is therefore pinned: if trimming would drop it, it is restated
+        at the front instead."""
         system = self.messages[0]
         rest = self.messages[1:]
         keep = self.core.config.context_messages
-        if len(rest) <= keep:
-            return self.messages
-        rest = rest[-keep:]
-        while rest and rest[0].get("role") == "tool":
-            rest = rest[1:]
-        return [system] + rest
+        if keep and len(rest) > keep:  # secondary hard cap, kept for back-compat
+            rest = rest[-keep:]
+
+        # The system prompt is fixed overhead — it comes out of the same budget but
+        # cannot be trimmed, so only the remainder is available to the conversation.
+        budget = self._window_budget() - _message_chars(system)
+        total = 0
+        start = len(rest)
+        for i in range(len(rest) - 1, -1, -1):
+            cost = _message_chars(rest[i])
+            if start < len(rest) and total + cost > budget:
+                break  # always keep at least the newest message, however large
+            total += cost
+            start = i
+
+        # Never cut between an assistant's tool_calls and its results: extend
+        # backwards to include the call that owns them (a step's request and result
+        # only make sense together, and the window is invalid without the pair).
+        while start > 0 and rest[start].get("role") == "tool":
+            start -= 1
+        kept = rest[start:]
+        # Only if the history itself begins with orphaned results (e.g. right after
+        # compaction) is there nothing to extend to — then they have to go.
+        while kept and kept[0].get("role") == "tool":
+            kept = kept[1:]
+
+        pin = self.turn_user_msg
+        if pin is not None and not any(m is pin for m in kept):
+            kept = [_restated(pin)] + kept
+        return [system] + kept
 
     def run(self, user_input: str) -> str:
         # Register as the current runner for this thread so nested spawns can
         # read our depth (works for sequential and parallel sub-agents alike).
         prev = getattr(self.core._tls, "runner", None)
         self.core._tls.runner = self
+        thread = threading.current_thread()
+        if self._is_sub:
+            with self.core.io_lock:
+                self.core._sub_threads.add(thread)
         try:
             return self._run(user_input)
+        except KeyboardInterrupt:
+            if not self._is_sub:
+                raise  # the main turn's interrupt belongs to the REPL
+            return self._partial("[cancelled by the user]")
         finally:
             self.core._tls.runner = prev
+            if self._is_sub:
+                with self.core.io_lock:
+                    self.core._sub_threads.discard(thread)
+
+    def _partial(self, label: str) -> str:
+        """What a sub-agent reports when it did not finish: the label plus whatever it
+        actually managed, so the parent gets facts instead of a bare error."""
+        detail = self.final_text or (
+            "Tool activity: " + "; ".join(self.activity[-8:]) if self.activity else "no output"
+        )
+        return f"{label}\n{detail}"
 
     def _run(self, user_input: str) -> str:
-        self.messages.append({"role": "user", "content": user_input})
+        # A previous turn may have been cut between a tool call and its result
+        # (Esc, Ctrl-C, a crash). Patch those holes before adding to the window.
+        repair_tool_transcript(self.messages)
+        self.turn_user_msg = {"role": "user", "content": user_input}
+        self.messages.append(self.turn_user_msg)
         console = self.core.console
         base = self.core.config.subagent_max_steps if self._is_sub else self.core.config.max_steps
         max_steps = max(1, int(round(base * self.core.step_scale())))
         # Stream only the main agent's output; sub-agent output is dimmed/summarized.
         streaming = self.core.config.stream and not self._is_sub
-        # Render the final answer as Markdown (code highlighting, lists, headings).
-        # When doing so we don't print content tokens raw mid-stream — we render the
-        # whole message once at the end; reasoning still streams live (dimmed).
         render_markdown = self.core.config.render_markdown and not self._is_sub
+        # Streaming + Markdown used to be mutually exclusive: the answer was buffered
+        # and printed at the end, so with the shipped defaults nothing but dimmed
+        # reasoning appeared during a 30-second local generation. Now Markdown blocks
+        # are rendered as they complete (mdstream), so both work at once.
+        md = MarkdownStream(console) if (streaming and render_markdown) else None
         stream_content_live = streaming and not render_markdown
         final_text = ""
 
@@ -136,8 +323,20 @@ class AgentRunner:
         parts: list[str] = []  # answer segments split by max_tokens truncation
         continuations = 0
         api_recoveries = 0
+        empty_nudges = 0
+        server_recoveries = 0
+        # The tool schemas are part of every request's prompt and are big (they
+        # dominate the fixed overhead), so context budgets must include them.
+        schemas = self.core.registry.schemas(self.allowed_tools)
+        schema_chars = len(json.dumps(schemas))
 
         for _ in range(max_steps):
+            if self.core.cancel.is_set():
+                if self._is_sub:
+                    return self._partial("[cancelled by the user]")
+                raise KeyboardInterrupt
+            self.steps_used += 1
+            self._ensure_room(schema_chars)
             client = self.core.models.client(self.tier)
             # Scale the response cap with effort — thinking counts against it, and
             # effort raises the thinking budget, so the ceiling must rise too.
@@ -157,12 +356,26 @@ class AgentRunner:
             )
             if spinner is not None:
                 spinner.start()
+            # Feeds the toolbar's live "✻ thinking · 12s" indicator (the Rich spinner
+            # above is unreachable while the live input area owns the screen).
+            if not self._is_sub:
+                _repl.turn_phase("thinking")
             _stopped = {"v": False}
 
             def _stop_spinner() -> None:
                 if spinner is not None and not _stopped["v"]:
                     _stopped["v"] = True
                     spinner.stop()
+
+            # Streamed reasoning is printed without a trailing newline, so anything
+            # printed next (a tool line, the answer) used to be glued onto the end of
+            # the model's last thinking line.
+            open_line = {"v": False}
+
+            def _close_line() -> None:
+                if open_line["v"]:
+                    open_line["v"] = False
+                    console.print()
 
             on_text = None
             rf: ReasoningFilter | None = None
@@ -171,16 +384,26 @@ class AgentRunner:
 
                 def on_text(delta: str, is_reasoning: bool = False, _rf: ReasoningFilter = rf) -> None:
                     _stop_spinner()  # first token (thinking or output) → drop the spinner
+                    if not self._is_sub:
+                        _repl.turn_tokens(max(1, len(delta) // 4))
+                        if not is_reasoning:
+                            _repl.turn_phase("writing")
                     if is_reasoning:  # the model's thinking, surfaced separately
-                        if show_reasoning:
+                        if self.core.config.show_reasoning:
                             console.print(delta, end="", style="dim", markup=False, highlight=False)
+                            open_line["v"] = not delta.endswith("\n")
                         return
                     for text, is_reason in _rf.feed(delta):  # also split any inline <think>
                         if is_reason:
-                            if show_reasoning:
+                            if self.core.config.show_reasoning:
                                 console.print(text, end="", style="dim", markup=False, highlight=False)
-                        elif stream_content_live:  # else: rendered as Markdown at the end
+                                open_line["v"] = not text.endswith("\n")
+                        elif md is not None:
+                            _close_line()  # thinking above must not run into the answer
+                            md.feed(text)
+                        elif stream_content_live:
                             console.print(text, end="", markup=False, highlight=False)
+                            open_line["v"] = not text.endswith("\n")
 
             window = self._window()
             # Clamp the cap to what actually fits in the model's context window:
@@ -190,13 +413,15 @@ class AgentRunner:
             # continuing is recoverable; exhausting the context is not.
             ctx = self.core.models.spec(self.tier).ctx
             if ctx:
-                room = ctx - _window_chars(window) // 4 - 2048
+                cpt = self.core.chars_per_token(self.tier)
+                prompt_tokens = int((_window_chars(window) + schema_chars) / cpt)
+                room = ctx - prompt_tokens - 1024
                 max_tokens = max(1024, min(max_tokens, room))
             try:
                 try:
                     message = client.chat(
                         window,
-                        tools=self.core.registry.schemas(self.allowed_tools),
+                        tools=schemas,
                         stream=streaming,
                         on_text=on_text,
                         reasoning=reasoning,
@@ -210,9 +435,23 @@ class AgentRunner:
                 # max_tokens. Retrying the same request verbatim won't help (the LLM
                 # client already did); feed the error back so the model can adapt.
                 # Errors with no status (server unreachable, interrupt) still raise.
-                if api_recoveries >= MAX_API_RECOVERIES or not isinstance(
-                    getattr(exc, "status_code", None), int
-                ):
+                if not isinstance(getattr(exc, "status_code", None), int):
+                    # No status code: the server never answered. Usually it died —
+                    # OOM-killed llama-servers used to brick their tier for the rest of
+                    # the session, with every later request failing on a connection
+                    # error the user could not interpret. Restart once and retry the
+                    # step (nothing was appended for the failed call, so this is safe).
+                    if server_recoveries < MAX_SERVER_RECOVERIES and (
+                        self.core.models.handle_connection_error(self.tier, exc)
+                    ):
+                        server_recoveries += 1
+                        self._emit(
+                            f"[yellow]{self._prefix}⎿ Model server restarted — retrying "
+                            "the request.[/yellow]"
+                        )
+                        continue
+                    raise
+                if api_recoveries >= MAX_API_RECOVERIES:
                     raise
                 api_recoveries += 1
                 err = str(exc)
@@ -237,7 +476,13 @@ class AgentRunner:
                     }
                 )
                 continue
-            self.core.record_usage(window, message.content)
+            self.core.record_usage(
+                window,
+                message.content,
+                usage=getattr(message, "usage", None),
+                tier=self.tier,
+                schema_chars=schema_chars,
+            )
             # Non-streaming: show the model's thinking (reasoning_content) dimmed.
             if not streaming and not self._is_sub and show_reasoning:
                 rc = reasoning_content_of(message)
@@ -245,12 +490,19 @@ class AgentRunner:
                     console.print(rc, style="dim", markup=False, highlight=False)
             if streaming and rf is not None:
                 for text, is_reason in rf.flush():
-                    if is_reason and show_reasoning:
+                    if is_reason and self.core.config.show_reasoning:
                         console.print(text, end="", style="dim", markup=False, highlight=False)
-                    elif not is_reason and stream_content_live:
-                        console.print(text, end="", markup=False, highlight=False)
+                        open_line["v"] = not text.endswith("\n")
+                    elif not is_reason:
+                        if md is not None:
+                            _close_line()
+                            md.feed(text)
+                        elif stream_content_live:
+                            console.print(text, end="", markup=False, highlight=False)
+                            open_line["v"] = not text.endswith("\n")
                 if stream_content_live and message.content:
                     console.print()  # newline after the streamed text
+                    open_line["v"] = False
 
             # Keep reasoning out of the stored conversation (saves context).
             clean_content, think_text = strip_reasoning(message.content)
@@ -267,6 +519,8 @@ class AgentRunner:
                     added = len(merged) - len(tool_calls)
                     tool_calls = merged
                     clean_content = strip_tool_call_text(clean_content)
+                    if md is not None:
+                        md.discard()  # it was protocol markup, not an answer
                     if added:
                         self._emit(
                             f"[dim]{self._prefix}(recovered {added} tool call(s) "
@@ -334,58 +588,154 @@ class AgentRunner:
                     "max_tokens in loca.toml for longer answers.[/yellow]"
                 )
 
+            # A response with no text AND no tool call is a dead end: the turn used to
+            # just end, leaving the user staring at nothing after a long wait. Nudge
+            # once, then say plainly that the model produced nothing.
+            if not tool_calls and not clean_content:
+                if empty_nudges < MAX_EMPTY_NUDGES:
+                    empty_nudges += 1
+                    self._emit(
+                        f"[dim]{self._prefix}(model returned an empty response — "
+                        "nudging it once)[/dim]"
+                    )
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[Loca] Your last response was empty — no text and no tool "
+                                "call. Answer the request in plain text now, or call a tool."
+                            ),
+                        }
+                    )
+                    continue
+                thinking = reasoning_content_of(message) or think_text or ""
+                if self._is_sub:
+                    # The parent can act on what the worker DID; it cannot act on silence.
+                    clean_content = self._partial("[no answer produced]")
+                else:
+                    clean_content = (
+                        "(The model produced no answer"
+                        + (f". Its last thinking was:\n{thinking[-500:]}" if thinking else ".)")
+                    )
+
             if clean_content:
                 if self._is_sub:
-                    self._emit(f"[dim]{self._prefix}{clean_content}[/dim]")
+                    self._emit(f"[dim]{self._prefix}{safe(clean_content)}[/dim]")
+                elif md is not None:
+                    _close_line()
+                    md.finish()  # renders the last block; the rest already appeared
                 elif render_markdown:
-                    if streaming:
-                        console.print()  # close any dangling streamed reasoning line
                     console.print(Markdown(clean_content))
                 elif streaming:
                     pass  # already printed live via on_text
                 else:
-                    console.print(clean_content)
+                    console.print(clean_content, markup=False, highlight=False)
                 final_text = clean_content
+                self.final_text = clean_content
 
             if not tool_calls:
                 return final_text
 
-            for tc in tool_calls:
+            _close_line()
+            for index, tc in enumerate(tool_calls):
+                if self.core.cancel.is_set():
+                    # Answer the calls we will not run, so the conversation stays
+                    # structurally valid for whatever happens next.
+                    for pending in tool_calls[index:]:
+                        self.messages.append({
+                            "role": "tool", "tool_call_id": pending.id,
+                            "name": pending.function.name,
+                            "content": "[cancelled by the user before this tool ran]",
+                        })
+                    if self._is_sub:
+                        return self._partial("[cancelled by the user]")
+                    raise KeyboardInterrupt
                 self._run_tool_call(tc)
             self._drain_pending_media()
 
         self._emit(f"[red]{self._prefix}Reached max tool-call steps.[/red]")
+        if self._is_sub:
+            # The parent must not read a partial result as a finished one.
+            return self._partial(f"[incomplete: hit the {max_steps}-step limit]")
         return final_text or "(stopped: reached max steps)"
 
     def _run_tool_call(self, tc: Any) -> None:
+        """Execute one tool call and ALWAYS append its result message.
+
+        The conversation is only valid if every assistant ``tool_calls`` entry is
+        followed by a matching ``role: tool`` message — llama.cpp's chat templates
+        reject a window where one is missing, so a raise here would poison every
+        later request in the session, not just this step. Nothing in this method may
+        propagate an exception (KeyboardInterrupt is deliberately excluded: Esc must
+        still unwind the turn, and ``repair_tool_transcript`` patches what it cut)."""
         name = tc.function.name
+        result = f"Error: tool '{name}' did not run."
         try:
-            args = json.loads(tc.function.arguments or "{}")
-        except json.JSONDecodeError:
-            args = None
-            result = f"Error: could not parse arguments for {name}: {tc.function.arguments!r}"
-
-        if args is None:
-            pass  # parse error already captured above
-        elif self.allowed_tools is not None and name not in self.allowed_tools:
-            result = f"Tool '{name}' is not permitted for this sub-agent (allowed: {', '.join(self.allowed_tools)})."
-            self._emit(f"[dim]{self._prefix}✗ {name} (not permitted)[/dim]")
-        else:
-            self._emit(f"[dim]{self._prefix}→ {name}({_brief_args(args)})[/dim]")
-            pre = self.core.hooks.run("PreToolUse", tool_name=name, payload={"tool": name, "args": args})
-            if pre.blocked:
-                result = f"Blocked by a PreToolUse hook: {pre.output or 'no reason given'}"
-            else:
-                result = self.core.registry.execute(name, args)
-                post = self.core.hooks.run(
-                    "PostToolUse", tool_name=name, payload={"tool": name, "args": args, "result": result[:2000]}
+            args = self._parse_args(tc)
+            if isinstance(args, str):  # a message, not arguments
+                result = args
+            elif self.allowed_tools is not None and name not in self.allowed_tools:
+                result = (
+                    f"Tool '{name}' is not permitted for this sub-agent "
+                    f"(allowed: {', '.join(self.allowed_tools)})."
                 )
-                if post.output:
-                    result = f"{result}\n\n[PostToolUse hook]\n{post.output}"
+                self._emit(f"[dim]{self._prefix}✗ {safe(name)} (not permitted)[/dim]")
+            else:
+                self.activity.append(f"{name}({_tool_args(name, args)})")
+                self._emit(f"[dim]{self._prefix}→ {name}({safe(_tool_args(name, args))})[/dim]")
+                if not self._is_sub:
+                    from . import repl as _repl
 
-        self.messages.append(
-            {"role": "tool", "tool_call_id": tc.id, "name": name, "content": result}
-        )
+                    _repl.turn_phase(name)
+                pre = self.core.hooks.run(
+                    "PreToolUse", tool_name=name, payload={"tool": name, "args": args}
+                )
+                if pre.blocked:
+                    result = f"Blocked by a PreToolUse hook: {pre.output or 'no reason given'}"
+                else:
+                    result = self.core.registry.execute(name, args)
+                    post = self.core.hooks.run(
+                        "PostToolUse",
+                        tool_name=name,
+                        payload={"tool": name, "args": args, "result": result[:2000]},
+                    )
+                    if post.output:
+                        result = f"{result}\n\n[PostToolUse hook]\n{post.output}"
+                    # Show the OUTCOME, not just the invocation: watching a weak model
+                    # work is most of what interrupting it early depends on.
+                    self._emit(f"[dim]{self._prefix}  ⎿ {safe(_result_summary(result))}[/dim]")
+        except Exception as exc:  # never leave the transcript half-written
+            result = f"Error: internal failure running {name}: {type(exc).__name__}: {exc}"
+            self._emit(f"[yellow]{self._prefix}⎿ {safe(result)}[/yellow]")
+        finally:
+            self.messages.append(
+                {"role": "tool", "tool_call_id": tc.id, "name": name, "content": result}
+            )
+
+    @staticmethod
+    def _parse_args(tc: Any) -> dict[str, Any] | str:
+        """Arguments for a tool call, or an error message telling the model how to retry.
+
+        Weak models emit JSON that is truncated, or valid JSON of the wrong shape
+        (a list, ``null``, a bare string). Tools take keyword arguments, so anything
+        but an object is a protocol error the model must be told about."""
+        raw = tc.function.arguments or "{}"
+        try:
+            args = json.loads(raw)
+        except json.JSONDecodeError:
+            snippet = raw if len(raw) <= 300 else raw[:300] + "…(truncated)"
+            return (
+                f"Error: the arguments for {tc.function.name} were not valid JSON: "
+                f"{snippet!r}. Emit the call again with a complete JSON object — if the "
+                "arguments were long (e.g. a whole file), split the work into smaller calls."
+            )
+        if not isinstance(args, dict):
+            return (
+                f"Error: arguments for {tc.function.name} must be a JSON object of named "
+                f"parameters, got {type(args).__name__}. Retry as "
+                '{"parameter": "value"}.'
+            )
+        return args
 
     def _drain_pending_media(self) -> None:
         """After a step's tool calls, fold in any media a tool loaded (e.g. an image
@@ -442,7 +792,7 @@ class Agent:
         self.skills = SkillManager(_layers(config.skills_dir, "skills", "skills", claude_sub="skills"))
         self.commands = CommandManager(_layers(config.commands_dir, "commands", claude_sub="commands"))
         self.agentdefs = AgentDefManager(_layers(config.agents_dir, "agents", "agents"))
-        self.hooks = HookManager(config.hooks, self.console, self.workspace)
+        self.hooks = HookManager(config.hooks, self.console, self.workspace, timeout=config.hook_timeout)
         self.background = BackgroundManager(self.workspace)
 
         self.permissions = PermissionManager(config, self.console, self.workspace)
@@ -453,9 +803,16 @@ class Agent:
         self.plan_mode = config.plan_mode
         self.todos: list[dict[str, str]] = []  # lightweight task checklist
         self.usage = {"requests": 0, "prompt_chars": 0, "completion_chars": 0}
+        # Per-tier chars-per-token, calibrated from server-reported usage.
+        self._cpt: dict[str, float] = {}
         # Shared across runners: serializes console/prompt I/O when sub-agents
         # run in parallel, and tracks the current runner per thread (for depth).
         self.io_lock = threading.RLock()
+        # Set when the user interrupts: sub-agent runners check it between steps and
+        # before each tool call, so Esc stops a fan-out instead of waiting minutes for
+        # every worker to finish (the async exception only ever reached the parent).
+        self.cancel = threading.Event()
+        self._sub_threads: set[threading.Thread] = set()
         self._tls = threading.local()
         self.permissions.io_lock = self.io_lock
 
@@ -486,14 +843,54 @@ class Agent:
         """Rewrite the live system prompt to reflect current plan/effort/etc."""
         self.main.messages[0] = {"role": "system", "content": self._system()}
 
+    def request_cancel(self) -> None:
+        """Stop every runner as soon as it reaches a safe point, and nudge the
+        sub-agent threads so a blocked one unwinds too."""
+        self.cancel.set()
+        import ctypes
+
+        with self.io_lock:
+            threads = list(self._sub_threads)
+        for thread in threads:
+            if thread.ident is not None and thread.is_alive():
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_long(thread.ident), ctypes.py_object(KeyboardInterrupt)
+                )
+
     def step_scale(self) -> float:
         return EFFORT_PROFILES[self.config.effort]["step_scale"]
 
     # -- usage / context meter ------------------------------------------
-    def record_usage(self, window: list[dict[str, Any]], completion: str | None) -> None:
+    def chars_per_token(self, tier: str | None = None) -> float:
+        """Characters per token for a tier — the conversion every budget depends on.
+
+        Starts at the usual English-prose ratio and is re-calibrated from the token
+        counts the server reports (``record_usage``), because code and diffs run far
+        denser than prose: assuming 4.0 for a Python file under-counts by 20-35%, and
+        an under-counted window is one that overflows the model's real context."""
+        return self._cpt.get(tier or self.main.tier, DEFAULT_CHARS_PER_TOKEN)
+
+    def record_usage(
+        self,
+        window: list[dict[str, Any]],
+        completion: str | None,
+        usage: Any = None,
+        tier: str | None = None,
+        schema_chars: int = 0,
+    ) -> None:
+        prompt_chars = _window_chars(window)
         self.usage["requests"] += 1
-        self.usage["prompt_chars"] += _window_chars(window)
+        self.usage["prompt_chars"] += prompt_chars
         self.usage["completion_chars"] += len(completion or "")
+        # Calibrate chars-per-token from what the server actually counted, smoothed so
+        # one odd request can't swing the budget. Includes the tool schemas, which are
+        # part of the prompt the server tokenized.
+        tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        if tokens and tier:
+            observed = (prompt_chars + schema_chars) / tokens
+            observed = min(6.0, max(2.0, observed))
+            previous = self._cpt.get(tier, DEFAULT_CHARS_PER_TOKEN)
+            self._cpt[tier] = 0.7 * previous + 0.3 * observed
 
     def context_report(self) -> str:
         ctx = self.context_chars()
@@ -565,7 +962,9 @@ class Agent:
             try:
                 self.llama.start(tier, spec)
             except Exception as exc:
-                self.console.print(f"[yellow]Could not preload tier '{tier}': {exc}[/yellow]")
+                self.console.print(
+                    f"[yellow]Could not preload tier '{tier}': {safe(exc)}[/yellow]"
+                )
                 continue
             started.append(tier)
             used += cost
@@ -625,7 +1024,11 @@ class Agent:
         self.commands.reload()
         self.agentdefs.reload()
         self.todos = []
+        # Forget which files were read: after /clear the model has no memory of their
+        # contents, so the read-before-edit guard must not still vouch for them.
+        self.registry.ctx.seen_files.clear()
         self.main.tier = self.models.default_tier()
+        self.main.turn_user_msg = None
         self.main.reset_system(self._system())
 
     # -- context compaction ---------------------------------------------
@@ -638,6 +1041,7 @@ class Agent:
 
     def compact(self) -> str:
         """Summarize older turns into a single note, preserving recent ones."""
+        repair_tool_transcript(self.main.messages)  # never split a call from its result
         msgs = self.main.messages
         keep = max(0, self.config.compact_keep_recent)
         if len(msgs) <= keep + 1:
@@ -651,37 +1055,100 @@ class Agent:
         while tail and tail[0].get("role") == "tool":
             tail = tail[1:]
 
+        # Summarizing means a full model call on a local machine: seconds to minutes.
+        # Say so before it starts, not after.
+        self.console.print(f"[dim](compacting {len(head)} earlier messages…)[/dim]")
         summary = self._summarize(_render_transcript(head))
-        note = {
-            "role": "user",
-            "content": "[Summary of earlier conversation, compacted to save context]\n" + summary,
-        }
+        if summary is None:
+            # The conversation is the user's work. A failed summary is a reason to
+            # keep everything, not to replace it with an apology — there is no undo.
+            self.console.print(
+                "[yellow]Compaction failed (the summarizing model did not answer) — "
+                "keeping the full history. Free context with /clear if needed.[/yellow]"
+            )
+            return "Compaction failed; history unchanged."
+
+        note = {"role": "user", "content": self._summary_note(head, summary)}
         self.main.messages = [system, note] + tail
         self.console.print(f"[dim](compacted {len(head)} earlier messages into a summary)[/dim]")
         return f"Compacted {len(head)} messages into a summary."
 
-    def _summarize(self, transcript: str) -> str:
-        tier = self.models.cheapest() if len(self.models.tiers()) > 1 else self.models.default_tier()
-        prompt = (
-            "Summarize this conversation between a user and an AI coding agent. "
-            "Preserve the user's goals, decisions made, key facts and file paths "
-            "discovered, changes applied, and any unfinished tasks. Be concise but "
-            "complete. Output only the summary."
+    def _summary_note(self, head: list[dict[str, Any]], summary: str) -> str:
+        """The replacement message: the goal verbatim, live todos, then the summary.
+
+        The original request and the checklist are carried over in Python rather than
+        trusted to a small model's summary — they are the two things whose loss
+        derails the rest of the session."""
+        parts = [
+            "[Conversation summary — the earlier turns were compacted to save context. "
+            "This note replaces them; treat it as ground truth.]"
+        ]
+        first_user = next(
+            (
+                _content_text(m.get("content"))
+                for m in head
+                if m.get("role") == "user" and _content_text(m.get("content")).strip()
+            ),
+            "",
         )
+        if first_user:
+            parts.append(f'Original request (verbatim):\n"{first_user[:600]}"')
+        if self.todos:
+            marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+            rendered = "\n".join(
+                f"{marks.get(t.get('status'), '[ ]')} {t.get('content', '')}" for t in self.todos
+            )
+            parts.append(f"Task checklist (still current):\n{rendered}")
+        parts.append(summary)
+        return "\n\n".join(parts)
+
+    def _summary_tier(self) -> str:
+        """Which model summarizes: one that is already loaded, if there is one.
+
+        The cheap tier looks attractive but on a memory-bound machine it is usually
+        NOT resident — summarizing there cold-loads a second llama-server beside the
+        big one, which stalls the compaction for minutes and can overcommit RAM."""
+        cheap = self.models.cheapest() if len(self.models.tiers()) > 1 else None
+        for tier in (cheap, self.main.tier):
+            if not tier or not self.models.has_tier(tier):
+                continue
+            spec = self.models.spec(tier)
+            if not spec.gguf:
+                return tier  # a remote endpoint costs nothing to reach
+            server = getattr(self.llama, "_servers", {}).get(tier)
+            if server is not None and server.ready.is_set():
+                return tier
+        return self.main.tier
+
+    def _summarize(self, transcript: str) -> str | None:
+        """A structured summary of `transcript`, or None if the model didn't produce one."""
+        cap = max(2000, self.config.max_context_chars)
+        if len(transcript) > cap:
+            # Elide the MIDDLE. Head-truncating threw away the most recent turns —
+            # exactly the context compaction exists to carry forward.
+            head_cap = cap // 4
+            transcript = (
+                transcript[:head_cap]
+                + "\n\n...[middle of the conversation elided]...\n\n"
+                + transcript[-(cap - head_cap):]
+            )
         try:
-            msg = self.models.client(tier).chat(
+            msg = self.models.client(self._summary_tier()).chat(
                 [
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": transcript[: self.config.max_context_chars]},
-                ]
+                    {"role": "system", "content": SUMMARY_PROMPT},
+                    {"role": "user", "content": transcript},
+                ],
+                max_tokens=2048,  # a thinking model must not spend the whole budget here
             )
             clean, _ = strip_reasoning(msg.content)
-            return clean or "(summary unavailable)"
+            return clean or None
         except Exception as exc:
-            return f"(summary unavailable: {exc})"
+            self.console.print(f"[dim](summarizer error: {safe(exc)})[/dim]")
+            return None
 
     # -- turns -----------------------------------------------------------
     def run_turn(self, user_input: str | list) -> str:
+        self.cancel.clear()  # a cancellation belongs to the turn it interrupted
         self.maybe_compact()
         text = _content_text(user_input)
         submit = self.hooks.run("UserPromptSubmit", payload={"prompt": text})
@@ -702,7 +1169,9 @@ class Agent:
             if self.config.routing_mode == "auto" and len(self.models.tiers()) > 1:
                 self.console.print(f"[dim](routing → {tier})[/dim]")
         result = self.main.run(user_input)
-        self.hooks.run("Stop", payload={"final": result[:2000]})
+        stop = self.hooks.run("Stop", payload={"final": result[:2000]})
+        if stop.output:
+            self.console.print(f"[dim][Stop hook] {safe(stop.output)}[/dim]")
         return result
 
     def run_skill(self, name: str, arg: str) -> str:
@@ -714,7 +1183,7 @@ class Agent:
 
         skill = self.skills.get(name)
         if skill is None:
-            self.console.print(f"[red]No skill named '{name}'.[/red]")
+            self.console.print(f"[red]No skill named '{safe(name)}'.[/red]")
             return ""
         body = skill.body.replace("$ARGUMENTS", arg)
         try:
@@ -748,15 +1217,21 @@ class Agent:
         if vision_tier:
             runner.pending_vision_tier = vision_tier
 
-    def note_seen_paths(self, tokens: list[str]) -> None:
-        """Mark files as 'read' for the read-before-edit guard — used for files the
-        user attached via @mention (the model has their contents without a read_file)."""
+    def note_seen_paths(self, attachments: list[Any]) -> None:
+        """Mark @mentioned files as 'read' for the read-before-edit guard.
+
+        Accepts plain path strings or :class:`mentions.Attachment` tuples; an
+        attachment that was truncated counts as partly read, so the model can edit
+        precise strings in it but cannot overwrite the whole file from a partial view.
+        """
         ctx = self.registry.ctx
-        for token in tokens:
+        for item in attachments:
+            token = getattr(item, "token", item)
+            partial = bool(getattr(item, "partial", False))
             p = Path(token).expanduser()
             if not p.is_absolute():
                 p = self.workspace / token
-            ctx.mark_seen(p)
+            ctx.mark_seen(p, full=not partial)
 
     def run_subagent(
         self, task: str, tier: str | None = None, context: str | None = None, agent: str | None = None
@@ -816,11 +1291,34 @@ class Agent:
             )
             return index, res
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(work, i, spec) for i, spec in enumerate(tasks)]
-            for fut in concurrent.futures.as_completed(futures):
-                i, res = fut.result()
+        # Explicit pool rather than `with`: the context manager joins every worker on
+        # exit, so an interrupt had to wait out the slowest sub-agent — minutes on a
+        # local model, and after exit killed the servers the workers ground through
+        # connection-refused retries (the Ctrl-C hang).
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        futures = [pool.submit(work, i, spec) for i, spec in enumerate(tasks)]
+        try:
+            concurrent.futures.wait(futures)
+        except KeyboardInterrupt:
+            self.request_cancel()
+            concurrent.futures.wait(futures, timeout=8)
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        for i, fut in enumerate(futures):
+            if not fut.done():
+                results[i] = "[cancelled before this sub-agent finished]"
+                continue
+            try:
+                _, res = fut.result()
                 results[i] = res
+            except concurrent.futures.CancelledError:
+                results[i] = "[cancelled before this sub-agent started]"
+            except Exception as exc:
+                # One sub-agent failing used to raise out of the collection loop and
+                # throw away every other agent's completed work.
+                results[i] = f"[error] this sub-agent failed: {type(exc).__name__}: {exc}"
 
         blocks = []
         for i, spec in enumerate(tasks):
@@ -836,22 +1334,49 @@ class Agent:
         if agent and adef is None:
             return f"Error: no named agent '{agent}'. Available: {', '.join(d.name for d in self.agentdefs.all()) or '(none)'}"
 
+        allowed = adef.tools if adef is not None else None
+        if adef is not None and adef.tools:
+            # A `tools:` list naming only tools that don't exist leaves the sub-agent
+            # with NO tools, and it then answers from imagination with no way to gather
+            # a single fact. Say so instead.
+            unknown = adef.unknown_tools(set(self.registry.names()))
+            if unknown and len(unknown) == len(adef.tools):
+                return (
+                    f"Error: agent '{adef.name}' whitelists only unknown tools "
+                    f"({', '.join(unknown)}), so it would run with no tools at all. "
+                    "Fix its 'tools:' frontmatter."
+                )
+            if unknown:
+                allowed = [t for t in adef.tools if t not in unknown]
+                with self.io_lock:
+                    self.console.print(
+                        f"[yellow](agent '{safe(adef.name)}': ignoring unknown tools: "
+                        f"{safe(', '.join(unknown))})[/yellow]"
+                    )
+
         chosen = tier or (adef.tier if adef and adef.tier else None) or self.router.choose_tier(task)
         if not self.models.has_tier(chosen):
             chosen = self.models.default_tier()
+        # Sub-agents get the project/user memory too: standing rules ("always work on a
+        # branch") and project conventions applied to the main agent but not to the
+        # worker actually making the edits.
+        memory = _load_memory_for_subagent(self.config, self.workspace)
         if adef is not None:
-            system = build_named_subagent_prompt(adef, self.skills, self.workspace, chosen)
-            allowed = adef.tools
+            system = build_named_subagent_prompt(
+                adef, self.skills, self.workspace, chosen, memory=memory
+            )
         else:
-            system = build_subagent_prompt(self.config, self.skills, self.workspace, chosen)
-            allowed = None
+            system = build_subagent_prompt(
+                self.config, self.skills, self.workspace, chosen, memory=memory
+            )
 
         indent = "  " * (depth - 1)
         who = f" {tag}" if tag else ""
         who += f" '{agent}'" if agent else ""
         with self.io_lock:
             self.console.print(
-                f"[magenta]{indent}∟ sub-agent{who} (tier: {chosen}):[/magenta] {task[:100]}"
+                f"[magenta]{indent}∟ sub-agent{safe(who)} (tier: {chosen}):[/magenta] "
+                f"{safe(task[:100])}"
             )
         runner = AgentRunner(
             self,
@@ -865,10 +1390,72 @@ class Agent:
         prompt = task
         if context:
             prompt = f"Context from the main agent:\n{context}\n\nYour task:\n{task}"
+        started = time.monotonic()
         result = runner.run(prompt)
+        elapsed = time.monotonic() - started
         with self.io_lock:
-            self.console.print(f"[magenta]{indent}∟ sub-agent{who} done[/magenta]")
-        return result
+            self.console.print(
+                f"[magenta]{indent}∟ sub-agent{safe(who)} done[/magenta] "
+                f"[dim]({runner.steps_used} steps, {elapsed:.0f}s)[/dim]"
+            )
+        if not result.strip():
+            result = runner._partial("[no report produced]")
+        # Bound what a sub-agent can inject into the parent's context: an unbounded
+        # report can consume the window the parent needs to act on it.
+        return self.registry.ctx.truncate(result, self.config.subagent_result_chars)
+
+
+INTERRUPTED_RESULT = (
+    "[interrupted — this tool call was cancelled before a result was recorded. It may or "
+    "may not have taken effect; check before relying on it, and re-run if needed.]"
+)
+
+
+def repair_tool_transcript(messages: list[dict[str, Any]]) -> int:
+    """Give every assistant ``tool_calls`` entry a matching tool result.
+
+    A turn can end between "assistant asked for a tool" and "tool answered" — Esc,
+    Ctrl-C, a crashed renderer, a killed server. The dangling call makes the whole
+    window unusable (llama.cpp's templates raise on it), so the next turn would fail
+    for a reason that looks nothing like the cause. Runs before each turn and before
+    compaction; returns how many placeholders it inserted.
+    """
+    repaired = 0
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
+        calls = msg.get("tool_calls") if msg.get("role") == "assistant" else None
+        if not calls:
+            i += 1
+            continue
+        j = i + 1
+        answered: set[str] = set()
+        while j < len(messages) and messages[j].get("role") == "tool":
+            answered.add(messages[j].get("tool_call_id"))
+            j += 1
+        missing = [tc for tc in calls if tc.get("id") not in answered]
+        for offset, tc in enumerate(missing):
+            messages.insert(
+                j + offset,
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.get("id"),
+                    "name": tc.get("function", {}).get("name", "unknown"),
+                    "content": INTERRUPTED_RESULT,
+                },
+            )
+        repaired += len(missing)
+        i = j + len(missing)
+    return repaired
+
+
+def _load_memory_for_subagent(config: Config, workspace: Path) -> str:
+    from .memory import load_memory
+
+    try:
+        return load_memory(workspace, config.memory_file)
+    except Exception:
+        return ""  # memory is a convenience; never fail a spawn over it
 
 
 def _content_text(content: Any) -> str:
@@ -880,14 +1467,41 @@ def _content_text(content: Any) -> str:
     return content or ""
 
 
-def _window_chars(messages: list[dict[str, Any]]) -> int:
-    """Total prompt characters in a message window (content + tool-call args)."""
-    total = 0
-    for m in messages:
-        total += len(_content_text(m.get("content")))
-        for tc in m.get("tool_calls") or []:
-            total += len(tc.get("function", {}).get("arguments", "") or "")
+def _message_chars(message: dict[str, Any]) -> int:
+    """Prompt characters one message costs: text, tool-call args, and image data.
+
+    Image parts matter: a base64 data URL is hundreds of thousands of characters, so
+    counting only the text made an image-carrying conversation look nearly empty —
+    compaction never fired and the context meter under-reported."""
+    total = len(_content_text(message.get("content")))
+    content = message.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                url = (part.get("image_url") or {}).get("url", "")
+                total += len(url)
+    for tc in message.get("tool_calls") or []:
+        total += len(tc.get("function", {}).get("arguments", "") or "")
     return total
+
+
+def _window_chars(messages: list[dict[str, Any]]) -> int:
+    """Total prompt characters in a message window."""
+    return sum(_message_chars(m) for m in messages)
+
+
+def _restated(pin: dict[str, Any]) -> dict[str, Any]:
+    """The pinned user message, marked as a restatement when it is out of position."""
+    content = pin.get("content")
+    if isinstance(content, str):
+        return {
+            "role": "user",
+            "content": (
+                "[Your current task, restated — earlier context was trimmed to fit the "
+                "context window:]\n" + content
+            ),
+        }
+    return dict(pin)
 
 
 def _has_image(content: Any) -> bool:
@@ -910,6 +1524,78 @@ def _render_transcript(messages: list[dict[str, Any]]) -> str:
         else:
             lines.append(f"{role}: {content}")
     return "\n".join(lines)
+
+
+def _tool_args(name: str, args: dict[str, Any]) -> str:
+    """One-line argument display, per tool.
+
+    The generic key=value dump buried the one thing that matters (which file? which
+    command?) behind whatever the model happened to send first."""
+    def take(*keys: str) -> str | None:
+        for key in keys:
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    if name in ("read_file", "read_notebook"):
+        path = take("path")
+        span = ""
+        if args.get("start_line"):
+            span = f":{args['start_line']}" + (f"-{args['end_line']}" if args.get("end_line") else "")
+        return f"{path}{span}" if path else _brief_args(args)
+    if name in ("write_file", "edit_file", "edit_notebook", "make_dir", "delete_path"):
+        path = take("path")
+        if path is None:
+            return _brief_args(args)
+        extra = ""
+        if name == "write_file":
+            extra = f" (+{len(args.get('content') or '')} chars)"
+            if args.get("append"):
+                extra += " append"
+        return f"{path}{extra}"
+    if name == "move_path":
+        return f"{take('src')} → {take('dst')}"
+    if name in ("run_shell", "run_background"):
+        command = (take("command") or "").replace("\n", " ↵ ")
+        return command[:100] + ("…" if len(command) > 100 else "")
+    if name in ("grep", "glob"):
+        pattern = take("pattern") or ""
+        where = take("path", "glob")
+        return f"{pattern!r}" + (f" in {where}" if where else "")
+    if name in ("web_search", "web_fetch", "browser_fetch", "deep_research"):
+        return take("query", "url", "topic") or _brief_args(args)
+    if name in ("spawn_agent", "spawn_agents"):
+        if name == "spawn_agents":
+            tasks = args.get("tasks") or []
+            return f"{len(tasks)} task(s)" if isinstance(tasks, list) else _brief_args(args)
+        agent_name = take("agent")
+        task = (take("task") or "")[:70]
+        return f"{agent_name}: {task}" if agent_name else task
+    return _brief_args(args)
+
+
+def _result_summary(result: str) -> str:
+    """A one-line summary of a tool result, for the ⎿ line under the call."""
+    text = (result or "").strip()
+    if not text:
+        return "(no output)"
+    lines = text.splitlines()
+    if text.startswith("Error") or text.startswith("Blocked") or text.startswith("Denied"):
+        return lines[0][:160]
+    # run_shell results start with "$ cmd" then "(exit code: N)" (see tools/shell.py).
+    exit_code = None
+    for line in lines[:3]:
+        if line.startswith("(exit code:"):
+            exit_code = line[len("(exit code:"):].strip(" )")
+            break
+    if exit_code is not None:
+        body = [ln for ln in lines if ln and not ln.startswith(("$ ", "(exit code:", "--- std"))]
+        head = body[0][:100] if body else "(no output)"
+        return f"exit {exit_code} · {len(body)} line(s) · {head}"
+    if len(lines) == 1:
+        return lines[0][:160]
+    return f"{len(lines)} line(s) · {lines[0][:100]}"
 
 
 def _brief_args(args: dict[str, Any]) -> str:

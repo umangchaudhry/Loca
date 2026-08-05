@@ -56,13 +56,44 @@ def test_thinking_sampling_profile():
 
 
 def test_reasoning_request_scales_with_effort():
-    # gpt-oss: effort -> native reasoning_effort.
-    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "low") == {"reasoning_effort": "low"}
-    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "high") == {"reasoning_effort": "high"}
-    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "max") == {"reasoning_effort": "high"}
-    # thinking / hybrid models: effort -> reasoning-token budget (uncapped at max).
+    # gpt-oss: effort -> reasoning_effort, sent through chat_template_kwargs —
+    # llama.cpp only feeds template variables from there; a top-level
+    # reasoning_effort body field is never read (so /effort silently did nothing).
+    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "low") == {
+        "chat_template_kwargs": {"reasoning_effort": "low"}
+    }
+    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "high") == {
+        "chat_template_kwargs": {"reasoning_effort": "high"}
+    }
+    assert reasoning_request("gpt-oss-20b-mxfp4.gguf", "max") == {
+        "chat_template_kwargs": {"reasoning_effort": "high"}
+    }
+    # thinking models: effort -> reasoning-token budget (uncapped at max).
     assert reasoning_request("Qwen3-30B-A3B-Thinking-2507.gguf", "low") == {"thinking_budget_tokens": 512}
     assert reasoning_request("Qwen3.6-35B-A3B.gguf", "high") == {"thinking_budget_tokens": 8192}
     assert reasoning_request("Qwen3-30B-A3B-Thinking-2507.gguf", "max") == {}
     # non-thinking model (e.g. Qwen3-Coder Instruct): no reasoning control.
     assert reasoning_request("Qwen3-Coder-30B-A3B-Instruct.gguf", "high") == {}
+
+
+def test_low_effort_disables_thinking_only_for_hybrids():
+    # Hybrid Qwen3.x (thinking optional): low effort turns thinking off entirely
+    # via the template's enable_thinking switch.
+    assert reasoning_request("Qwen3.6-35B-A3B.gguf", "low") == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+    assert reasoning_request("Qwen3.5-27B.gguf", "low") == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+    # Always-thinking models have no such switch: they keep a budget instead.
+    assert reasoning_request("DeepSeek-R1-Distill-Qwen-32B.gguf", "low") == {
+        "thinking_budget_tokens": 512
+    }
+    assert reasoning_request("QwQ-32B.gguf", "low") == {"thinking_budget_tokens": 512}
+    assert reasoning_request("Qwen3-30B-A3B-Thinking-2507.gguf", "low") == {
+        "thinking_budget_tokens": 512
+    }
+    # Even a hybrid family name with a Thinking variant marker is thinking-only.
+    assert reasoning_request("Qwen3.6-35B-A3B-Thinking.gguf", "low") == {
+        "thinking_budget_tokens": 512
+    }

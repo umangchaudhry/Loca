@@ -28,11 +28,22 @@ def _human_size(num: int) -> str:
     return f"{size:.1f}GB"
 
 
-def _read_first_msg(path: Path) -> str:
+def _read_first_msg(path: Path, reason: str = "never read") -> str:
+    why = {
+        "never read": f"you have not read {path} in this session",
+        "changed on disk since you read it": (
+            f"{path} changed on disk after you read it — someone else (probably the user) "
+            "edited it, so your copy is stale"
+        ),
+        "only partly read": (
+            f"you only saw part of {path}, so overwriting it would delete the part you "
+            "never saw"
+        ),
+    }.get(reason, reason)
     return (
-        f"Blocked: read {path} before editing it. Call read_file on it first so your "
-        "change is grounded in the file's actual current contents, then retry. (Disable "
-        "this guard with require_read_before_edit = false if you must.)"
+        f"Blocked: {why}. Call read_file on it first so your change is grounded in the "
+        "file's actual current contents, then retry. (Disable this guard with "
+        "require_read_before_edit = false if you must.)"
     )
 
 
@@ -63,10 +74,22 @@ def _show_diff(ctx: ToolContext, path: Path, old: str, new: str, max_lines: int 
         ctx.console.print(text)
 
 
+def _looks_binary(path: Path) -> bool:
+    """A NUL byte in the first 8 KB is the usual heuristic for "not text"."""
+    try:
+        with path.open("rb") as fh:
+            return b"\x00" in fh.read(8192)
+    except OSError:
+        return False
+
+
 def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args["path"])
     if not path.is_file():
         return f"Error: no such file: {path}"
+    ok, reason = ctx.permissions.gate_read("read_file", path)
+    if not ok:
+        return reason or "Denied: file was not read."
     suffix = path.suffix.lower()
     if suffix in _IMAGE_MIME:
         return _read_image(path, ctx, suffix)
@@ -77,10 +100,30 @@ def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     start = max(1, int(args.get("start_line", 1)))
     end = args.get("end_line")
     end = len(lines) if end is None else int(end)
+    if lines and start > len(lines):
+        # Reporting "(file is empty)" here was actively misleading, and it also marked
+        # the file as fully seen — which then authorized overwriting content the model
+        # had never been shown.
+        return (
+            f"Error: start_line {start} is past the end of {path} ({len(lines)} lines). "
+            f"Use start_line between 1 and {len(lines)}."
+        )
     selected = lines[start - 1 : end]
     numbered = "\n".join(f"{i:>6}\t{ln}" for i, ln in enumerate(selected, start=start))
-    ctx.mark_seen(path)
-    return ctx.truncate(numbered or "(file is empty)")
+    body = numbered or "(file is empty)"
+    out = ctx.truncate(body)
+    clipped = out != body
+    # "Fully seen" only if the whole file was shown: the entire line range AND nothing
+    # clipped by the output limit. Anything less must not license a blind overwrite.
+    whole = start == 1 and end >= len(lines) and not clipped
+    ctx.mark_seen(path, full=whole)
+    if lines and not whole:
+        out += (
+            f"\n\n[showed lines {start}-{min(end, len(lines))} of {len(lines)}"
+            + (" (clipped by the output limit)" if clipped else "")
+            + "; call read_file again with start_line to see the rest]"
+        )
+    return out
 
 
 def _vision_destination(ctx: ToolContext, current_tier: str) -> str | None:
@@ -120,7 +163,8 @@ def _read_image(path: Path, ctx: ToolContext, suffix: str) -> str:
     part = {"type": "image_url", "image_url": {"url": f"data:{_IMAGE_MIME[suffix]};base64,{b64}"}}
     switch = dest if dest != current_tier else None
     core.note_image(part, switch)
-    ctx.mark_seen(path)
+    # Seen as pixels, not as text: never enough to justify overwriting the file.
+    ctx.mark_seen(path, full=False)
     extra = f" Routing to vision tier '{dest}' to view it." if switch else ""
     return f"Loaded image {path} ({size}) — shown below for you to view.{extra}"
 
@@ -149,14 +193,17 @@ def _read_pdf(path: Path, ctx: ToolContext) -> str:
         except Exception as exc:
             text = f"(could not extract page {i}: {exc})"
         blocks.append(f"--- page {i} ---\n{text or '(no extractable text)'}")
-    ctx.mark_seen(path)
+    ctx.mark_seen(path, full=False)  # extracted text, not the PDF's bytes
     return ctx.truncate("\n\n".join(blocks))
 
 
 _PLAN_BLOCK = (
-    "Blocked: plan mode is read-only — no file changes allowed yet. Do NOT try to leave "
-    "plan mode with other tools (e.g. set_model); only the user can, by approving your "
-    "plan. Finish investigating, call present_plan ONCE, and wait for approval."
+    "Blocked: plan mode is read-only. Blocked here: write_file, edit_file, make_dir, "
+    "move_path, delete_path, edit_notebook, run_background, non-read-only run_shell, and "
+    "MCP tools that can change external state. Still available: read_file, grep, glob, "
+    "list_dir, read_notebook, and read-only shell (ls, cat, git status/log/diff/show). "
+    "Do NOT try to leave plan mode with other tools (e.g. set_model); only the user can, "
+    "by approving your plan. Finish investigating, call present_plan ONCE, and wait."
 )
 
 
@@ -167,22 +214,45 @@ def _write_file(args: dict[str, Any], ctx: ToolContext) -> str:
     content = args["content"]
     append = bool(args.get("append")) and path.is_file()
     # Overwriting an existing file you never read can clobber content you only
-    # imagined. Require a prior read first (new files are fine, and appending
-    # never destroys existing bytes — it's how large files get written in parts).
-    if path.is_file() and not append and ctx.config.require_read_before_edit and not ctx.is_seen(path):
-        return _read_first_msg(path)
+    # imagined. Require having seen the WHOLE current file first (new files are fine,
+    # and appending never destroys existing bytes — it's how large files get written
+    # in parts).
+    if path.is_file() and not append and ctx.config.require_read_before_edit:
+        if not ctx.is_seen(path, require_full=True):
+            return _read_first_msg(path, ctx.seen_reason(path, require_full=True))
     action = "Append to" if append else ("Overwrite" if path.exists() else "Create")
+
+    if append:
+        # Append as BYTES. Reading the file back as text with errors="replace" and
+        # rewriting the whole thing silently rewrote every undecodable byte as U+FFFD
+        # and normalized line endings — corrupting the file this path exists to grow.
+        if _looks_binary(path):
+            return (
+                f"Error: {path} looks like a binary file — appending text would corrupt "
+                "it. Write to a different path."
+            )
+        _show_diff(ctx, path, "", content)
+        ok, reason = ctx.permissions.gate_path(
+            "write_file", path, f"{action} {path} ({len(content)} chars)"
+        )
+        if not ok:
+            return reason or "Denied: file was not written."
+        with path.open("ab") as fh:
+            fh.write(content.encode("utf-8"))
+        # An appended-to file has NOT been fully seen (the model never read the head),
+        # so it must not become overwritable on the strength of this call.
+        ctx.mark_seen(path, full=False)
+        return f"Appended {len(content)} chars to {path}"
+
     old = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-    new = old + content if append else content
-    _show_diff(ctx, path, old, new)
+    _show_diff(ctx, path, old, content)
     ok, reason = ctx.permissions.gate_path("write_file", path, f"{action} {path} ({len(content)} chars)")
     if not ok:
         return reason or "Denied: file was not written."
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(new, encoding="utf-8")
-    ctx.mark_seen(path)  # the model now knows this file's contents
-    verb = "Appended" if append else "Wrote"
-    return f"{verb} {len(content)} chars to {path}"
+    path.write_text(content, encoding="utf-8")
+    ctx.mark_seen(path)  # the model now knows this file's contents exactly
+    return f"Wrote {len(content)} chars to {path}"
 
 
 def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
@@ -191,8 +261,10 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args["path"])
     if not path.is_file():
         return f"Error: no such file: {path}"
+    # A partial read is fine here (old_string is matched against the real bytes), but
+    # a file that changed under us is not — the model's picture is stale.
     if ctx.config.require_read_before_edit and not ctx.is_seen(path):
-        return _read_first_msg(path)
+        return _read_first_msg(path, ctx.seen_reason(path))
     old = args["old_string"]
     new = args["new_string"]
     text = path.read_text(encoding="utf-8")
@@ -209,8 +281,11 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     ok, reason = ctx.permissions.gate_path("edit_file", path, f"Edit {path} ({count} replacement(s))")
     if not ok:
         return reason or "Denied: file was not edited."
+    was_full = ctx.seen_full(path)
     path.write_text(new_text, encoding="utf-8")
-    ctx.mark_seen(path)
+    # Re-stamp so the edit itself doesn't read as "changed on disk", but an edit
+    # reveals nothing new: a file only partly read stays partly read.
+    ctx.mark_seen(path, full=was_full)
     return f"Edited {path} ({count} replacement(s))"
 
 
@@ -218,6 +293,9 @@ def _list_dir(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args.get("path", "."))
     if not path.is_dir():
         return f"Error: not a directory: {path}"
+    ok, reason = ctx.permissions.gate_read("list_dir", path)
+    if not ok:
+        return reason or "Denied: directory was not listed."
     entries = []
     for child in sorted(path.iterdir()):
         suffix = "/" if child.is_dir() else ""
@@ -243,11 +321,20 @@ def _move_path(args: dict[str, Any], ctx: ToolContext) -> str:
     dst = ctx.resolve(args["dst"])
     if not src.exists():
         return f"Error: source does not exist: {src}"
-    ok, reason = ctx.permissions.gate_path("move_path", dst, f"Move {src} -> {dst}")
+    action = f"Move {src} -> {dst}" + (" (overwrites the destination)" if dst.exists() else "")
+    ok, reason = ctx.permissions.gate_move(src, dst, action)
     if not ok:
         return reason or "Denied."
+    was_full = ctx.seen_full(src)
+    seen = ctx.is_seen(src)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dst))
+    # Carry the grounding state across the rename, and drop it for the old path:
+    # otherwise moving a file onto a never-read path laundered away the
+    # read-before-edit guard for the destination.
+    ctx.forget_seen(src)
+    if seen:
+        ctx.mark_seen(dst, full=was_full)
     return f"Moved {src} -> {dst}"
 
 
@@ -258,7 +345,11 @@ def _delete_path(args: dict[str, Any], ctx: ToolContext) -> str:
     if not path.exists():
         return f"Error: does not exist: {path}"
     kind = "directory tree" if path.is_dir() else "file"
-    ok, reason = ctx.permissions.gate_path("delete_path", path, f"DELETE {kind} {path}")
+    # force_ask: deletion is the one action no mode performs silently — the tool has
+    # always advertised "always gated by permission", but auto/allowlist skipped it.
+    ok, reason = ctx.permissions.gate_path(
+        "delete_path", path, f"DELETE {kind} {path}", force_ask=True
+    )
     if not ok:
         return reason or "Denied."
     if path.is_dir():

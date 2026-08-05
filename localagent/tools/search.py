@@ -34,6 +34,9 @@ def _glob(args: dict[str, Any], ctx: ToolContext) -> str:
     base = ctx.resolve(args.get("path", "."))
     if not base.is_dir():
         return f"Error: not a directory: {base}"
+    ok, reason = ctx.permissions.gate_read("glob", base)
+    if not ok:
+        return reason or "Denied: directory was not searched."
     matches = sorted(str(p.relative_to(base)) for p in _iter_files(base, pattern))
     limit = int(args.get("max_results", 500))
     shown = matches[:limit]
@@ -54,6 +57,9 @@ def _grep(args: dict[str, Any], ctx: ToolContext) -> str:
     file_glob = args.get("glob", "**/*")
     max_results = int(args.get("max_results", 200))
 
+    ok, reason = ctx.permissions.gate_read("grep", base)
+    if not ok:
+        return reason or "Denied: path was not searched."
     if base.is_file():
         files: Iterable[Path] = [base]
         root = base.parent

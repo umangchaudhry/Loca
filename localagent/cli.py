@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from collections import deque
 from pathlib import Path
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
-from . import __version__, download, repl, session as sessions
+from . import __version__, display, download, repl, session as sessions
 from .agent import Agent
 from .config import VALID_EFFORT, VALID_MODES, VALID_ROUTING, load_config
+from .display import safe
 from .localmodels import discover, resolve_models_dir
 from .mentions import build_turn_content
 
@@ -38,8 +41,10 @@ HELP = """\
   /tools           List enabled tools
   /memory          Show the persistent project memory file
   /commands        List user-defined slash commands (.loca/commands/*.md)
+  /doctor          Diagnose model servers: memory, state, restarts, logs
   /mcp             List connected MCP servers and their tools
   /agents          List named sub-agents (.loca/agents/*.md)
+  /hooks           List configured lifecycle hooks (and rejected entries)
   /todos           Show the current task checklist
   /compact         Summarize older turns to free up context now
   /context, /cost  Show context-window usage and token estimates
@@ -83,6 +88,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stream", action="store_true", help="Disable streaming output.")
     p.add_argument("--workspace", help="Directory the agent operates in.")
     p.add_argument("--resume", metavar="NAME", help="Resume a saved session by name.")
+    p.add_argument(
+        "--continue", dest="cont", action="store_true",
+        help="Resume this project's most recent conversation (autosaved every turn).",
+    )
     p.add_argument("-p", "--prompt", help="Run a single prompt non-interactively and exit.")
     p.add_argument("--models-dir", dest="models_dir", help="Folder of local .gguf models.")
     p.add_argument(
@@ -222,9 +231,9 @@ def _slash(agent: Agent, line: str) -> bool:
         if arg:
             try:
                 agent.permissions.set_mode(arg)
-                console.print(f"Permission mode set to [yellow]{arg}[/yellow].")
+                console.print(f"Permission mode set to [yellow]{safe(arg)}[/yellow].")
             except ValueError as exc:
-                console.print(f"[red]{exc}[/red]")
+                console.print(f"[red]{safe(exc)}[/red]")
         else:
             console.print(f"Permission mode: [yellow]{agent.permissions.mode}[/yellow]")
     elif cmd == "/plan":
@@ -239,9 +248,9 @@ def _slash(agent: Agent, line: str) -> bool:
         if arg:
             try:
                 agent.set_effort(arg)
-                console.print(f"Effort set to [yellow]{arg}[/yellow].")
+                console.print(f"Effort set to [yellow]{safe(arg)}[/yellow].")
             except ValueError as exc:
-                console.print(f"[red]{exc}[/red]")
+                console.print(f"[red]{safe(exc)}[/red]")
         else:
             console.print(f"Effort: [yellow]{agent.config.effort}[/yellow]")
     elif cmd == "/route":
@@ -254,7 +263,7 @@ def _slash(agent: Agent, line: str) -> bool:
                 console.print("[red]auto routing needs 2+ model tiers (see /models)[/red]")
             else:
                 agent.config.routing_mode = arg
-                console.print(f"Routing mode set to [yellow]{arg}[/yellow].")
+                console.print(f"Routing mode set to [yellow]{safe(arg)}[/yellow].")
         else:
             console.print(f"Routing mode: [yellow]{agent.config.routing_mode}[/yellow]")
     elif cmd == "/tier":
@@ -267,7 +276,7 @@ def _slash(agent: Agent, line: str) -> bool:
             else:
                 agent.config.default_tier = arg
                 agent.main.tier = arg
-                console.print(f"Default tier set to [cyan]{arg}[/cyan].")
+                console.print(f"Default tier set to [cyan]{safe(arg)}[/cyan].")
         else:
             console.print(f"Default tier: [cyan]{agent.models.default_tier()}[/cyan]")
     elif cmd == "/models":
@@ -292,11 +301,11 @@ def _slash(agent: Agent, line: str) -> bool:
             else:
                 agent.models.spec(tier).model = arg
                 agent.models._clients.pop(tier, None)  # rebuild client with the new id
-                console.print(f"Set tier [cyan]{tier}[/cyan] model id to [cyan]{arg}[/cyan].")
+                console.print(f"Set tier [cyan]{tier}[/cyan] model id to [cyan]{safe(arg)}[/cyan].")
         else:
             spec = agent.models.spec(tier)
             cur = Path(spec.gguf).name if spec.gguf else (spec.model or "(auto)")
-            console.print(f"Tier [cyan]{tier}[/cyan] model: [cyan]{cur}[/cyan]")
+            console.print(f"Tier [cyan]{tier}[/cyan] model: [cyan]{safe(cur)}[/cyan]")
     elif cmd == "/skills":
         console.print(agent.skills.catalog())
     elif cmd == "/tools":
@@ -306,7 +315,7 @@ def _slash(agent: Agent, line: str) -> bool:
         if not mem.is_absolute():
             mem = agent.workspace / mem
         if mem.is_file():
-            console.print(Panel(mem.read_text(encoding="utf-8"), title=str(mem)))
+            console.print(Panel(Text(mem.read_text(encoding="utf-8")), title=str(mem)))
         else:
             console.print(f"[dim]No memory file at {mem}[/dim]")
     elif cmd == "/todos":
@@ -314,22 +323,34 @@ def _slash(agent: Agent, line: str) -> bool:
             console.print("[dim]No todos.[/dim]")
         else:
             marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
-            console.print("\n".join(f"{marks.get(t['status'], '[ ]')} {t['content']}" for t in agent.todos))
+            console.print("\n".join(f"{marks.get(t['status'], '[ ]')} {safe(t['content'])}" for t in agent.todos))
     elif cmd == "/save":
         try:
             name = sessions.save(agent, arg or None)
-            console.print(f"Saved session as [green]{name}[/green].")
+            console.print(f"Saved session as [green]{safe(name)}[/green].")
         except Exception as exc:
-            console.print(f"[red]Save failed: {exc}[/red]")
+            console.print(f"[red]Save failed: {safe(exc)}[/red]")
     elif cmd == "/resume":
-        if not arg:
-            names = sessions.list_sessions()
-            console.print("Saved sessions:\n" + ("\n".join(f"  - {n}" for n in names) or "  (none)"))
-        else:
+        if arg:
             try:
-                console.print(sessions.resume(agent, arg))
+                console.print(safe(sessions.resume(agent, arg)))
             except Exception as exc:
-                console.print(f"[red]Resume failed: {exc}[/red]")
+                console.print(f"[red]Resume failed: {safe(exc)}[/red]")
+        else:
+            found = sessions.entries(agent.workspace)
+            if not found:
+                console.print("[dim]No saved conversations yet.[/dim]")
+            else:
+                labels = [
+                    f"{e['saved_at'] or '?'} · {e['messages']} msgs · {e['preview']}"
+                    for e in found[:20]
+                ]
+                choice = repl.select(console, "Resume which conversation?", labels)
+                if choice is not None:
+                    try:
+                        console.print(safe(sessions.resume_path(agent, found[choice]["path"])))
+                    except Exception as exc:
+                        console.print(f"[red]Resume failed: {safe(exc)}[/red]")
     elif cmd == "/sessions":
         names = sessions.list_sessions()
         console.print("Saved sessions:\n" + ("\n".join(f"  - {n}" for n in names) or "  (none)"))
@@ -339,10 +360,15 @@ def _slash(agent: Agent, line: str) -> bool:
         console.print(agent.context_report())
     elif cmd == "/commands":
         console.print(agent.commands.catalog())
+    elif cmd == "/doctor":
+        console.print(agent.llama.diagnostics())
     elif cmd == "/mcp":
         console.print("[bold]MCP servers[/bold]\n" + agent.mcp.describe())
     elif cmd == "/agents":
         console.print("[bold]Named sub-agents[/bold]\n" + agent.agentdefs.catalog())
+    elif cmd == "/hooks":
+        # Hook commands are untrusted config text — escape before printing.
+        console.print("[bold]Lifecycle hooks[/bold]\n" + safe(agent.hooks.describe()))
     elif cmd == "/init":
         from . import setup
 
@@ -368,9 +394,9 @@ def _slash(agent: Agent, line: str) -> bool:
             if rendered:
                 agent.run_turn(rendered)
             else:
-                console.print(f"[red]MCP prompt '{name}' returned nothing.[/red]")
+                console.print(f"[red]MCP prompt '{safe(name)}' returned nothing.[/red]")
         else:
-            console.print(f"[red]Unknown command: {cmd}[/red] (try /help)")
+            console.print(f"[red]Unknown command: {safe(cmd)}[/red] (try /help)")
     return True
 
 
@@ -419,23 +445,40 @@ def _interactive(agent: Agent) -> None:
                 console.print("[dim]Bye.[/dim]")
                 return
             continue
+        turn_started = time.monotonic()
         try:
+            # A collapsed paste is a placeholder in the input line; the model gets the
+            # real text.
+            line = repl.expand_pastes(session, line)
             content, attached = build_turn_content(line, agent.workspace)
             if attached:
-                console.print(f"[dim](attached: {', '.join(attached)})[/dim]")
+                names = ", ".join(
+                    f"{a.token} (truncated)" if a.partial else a.token for a in attached
+                )
+                console.print(f"[dim](attached: {safe(names)})[/dim]")
                 agent.note_seen_paths(attached)  # attached files count as read
             # Run the turn with the input area kept live: typing queues the next
             # message, Shift+Tab changes mode, Esc interrupts, Ctrl-C quits.
-            turn = repl.run_turn_live(session, lambda: agent.run_turn(content), console)
+            turn = repl.run_turn_live(
+                session, lambda: agent.run_turn(content), console,
+                on_cancel=agent.request_cancel,  # stops sub-agents, not just the turn
+            )
             if turn is not None:
                 pending.extend(turn.queued)
                 draft = turn.draft
             console.print(f"[dim]· {agent.status_line()}[/dim]")
+            # A local turn can take minutes; ring once so the user can look away.
+            if getattr(agent.config, "bell", True) and time.monotonic() - turn_started > 3:
+                console.bell()
         except (repl.ReplExit, KeyboardInterrupt):  # Ctrl-C during a turn quits
             console.print("\n[dim]Bye.[/dim]")
             return
         except Exception as exc:
-            console.print(f"[red]Error: {type(exc).__name__}: {exc}[/red]")
+            console.print(display.err_line(exc))
+        finally:
+            # Snapshot after every turn — including an interrupted or failed one, which
+            # is exactly when the user most wants the conversation back.
+            sessions.autosave(agent)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -453,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             provision.setup_llama(console)
         except Exception as exc:
-            console.print(f"[red]Setup failed: {exc}[/red]")
+            console.print(f"[red]Setup failed: {safe(exc)}[/red]")
             return 1
         return 0
 
@@ -466,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             download.pull(args.pull, config.models_dir)
         except Exception as exc:
-            console.print(f"[red]Pull failed: {exc}[/red]")
+            console.print(f"[red]Pull failed: {safe(exc)}[/red]")
             return 1
         console.print(f"[green]Downloaded[/green] {args.pull} → {resolve_models_dir(config.models_dir)}")
         return 0
@@ -498,15 +541,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         agent = Agent(config, console=console)
     except Exception as exc:
-        console.print(f"[red]Failed to start: {exc}[/red]")
+        console.print(f"[red]Failed to start: {safe(exc)}[/red]")
         return 1
 
     if args.resume:
         try:
-            console.print(sessions.resume(agent, args.resume))
+            console.print(safe(sessions.resume(agent, args.resume)))
         except Exception as exc:
-            console.print(f"[red]Resume failed: {exc}[/red]")
+            console.print(f"[red]Resume failed: {safe(exc)}[/red]")
             return 1
+    elif args.cont:
+        message = sessions.load_latest(agent)
+        console.print(
+            safe(message) if message
+            else "[dim]No previous conversation for this folder yet.[/dim]"
+        )
 
     # Resolve the default tier's model now so we fail fast with a friendly message.
     setup_hint = (
@@ -519,6 +568,12 @@ def main(argv: list[str] | None = None) -> int:
     # loads in the background (which tiers preload is memory-aware — see
     # Agent.preload_local_models). Non-interactive runs skip this: run_turn
     # starts and waits for exactly what it needs anyway.
+    # Adopt a warm server from a previous or parallel session, and reap any 20GB
+    # orphan left behind by a hard kill, before deciding what to load.
+    try:
+        agent.llama.reap_or_adopt()
+    except Exception as exc:
+        console.print(f"[dim](could not check for existing model servers: {safe(exc)})[/dim]")
     preloaded = agent.preload_local_models() if not args.prompt else []
     model_line, needs_setup = _banner_model_line(agent, preloaded)
 
@@ -528,11 +583,14 @@ def main(argv: list[str] | None = None) -> int:
 
     start = agent.hooks.run("SessionStart", payload={"workspace": str(agent.workspace)})
     if start.output:
-        console.print(f"[dim][SessionStart hook]\n{start.output}[/dim]")
+        console.print(f"[dim][SessionStart hook]\n{safe(start.output)}[/dim]")
 
     try:
         if args.prompt:
             agent.run_turn(args.prompt)
+            # Snapshot the one-shot turn too, so `loca --continue` can pick up an
+            # investigation that started as `loca -p "..."`.
+            sessions.autosave(agent)
             return 0
 
         console.print(
@@ -546,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
         _interactive(agent)
         return 0
     finally:
+        # Cancel first: otherwise worker threads grind through connection-refused
+        # retries against servers this block is about to kill, and exit hangs.
+        agent.request_cancel()
         agent.mcp.stop_all()
         agent.background.stop_all()
         agent.llama.stop_all()

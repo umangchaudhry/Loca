@@ -1,7 +1,7 @@
 # Loca — Technical Specifications
 
 How Loca works under the hood, for people who want to understand or extend it. It's a
-small, deliberately readable Python codebase (~6,000 lines) — you can read every file.
+small, deliberately readable Python codebase (~7,300 lines) — you can read every file.
 
 For day-to-day usage see the [README](../README.md); for findings and contributor notes
 see [DEVELOPMENT.md](DEVELOPMENT.md).
@@ -96,14 +96,17 @@ background while the user types). Tiers that don't co-fit — e.g. the small tie
 large one on a 48GB Mac — still launch lazily on first use. The launch command is:
 
 ```
-llama-server -m <model.gguf> --host 127.0.0.1 --port <auto> --jinja -ngl 99 -c 32768
+llama-server -m <model.gguf> --host 127.0.0.1 --port <auto> --jinja -ngl 99 [-c <ctx>]
 ```
 
 - **`--jinja`** is required for OpenAI-style tool calling — without it the server rejects any
   request that includes tools.
 - **`-ngl 99`** offloads all layers to the Apple GPU (Metal) — essential for usable speed on
   a 30B model.
-- **`-c 32768`** sets a 32k context window (override per tier with `ctx`).
+- **`-c <ctx>`** is passed only when the tier has a context size set — `ctx` is written by
+  `loca --init` and by auto-discovery (auto-sized to your RAM), or set per tier by hand. If
+  no `ctx` is set, the flag is omitted and llama-server uses its own default window (4096
+  tokens).
 
 The binary is resolved in this order: an explicit `llama_server_bin` path → `PATH` (e.g.
 Homebrew) → `~/.loca/bin/llama-server` (downloaded by `loca --setup-llama`). `--mmproj` is
@@ -140,8 +143,10 @@ is_reasoning=True)`, and `llm.reasoning_content_of()` reads it (falling back to 
 `localmodels.reasoning_request()` maps effort → the model's reasoning level: gpt-oss gets a
 native `reasoning_effort` (low/medium/high); thinking/hybrid models (Qwen3-Thinking, Qwen3.6,
 DeepSeek-R1, …) get a llama.cpp `thinking_budget_tokens` (low 512 → high 8192, uncapped at
-max). Both are sent raw via `extra_body`. So "effort" scales *real* thinking — verified: the
-budget changes reasoning length end-to-end.
+max). Both are sent raw as top-level request-body fields via `extra_body`. What's verified
+is that Loca constructs and sends this mapping; whether the server actually honors these
+fields (and thus whether effort truly changes reasoning length) has not been confirmed
+end-to-end.
 
 ### Tool-call recovery
 
@@ -346,8 +351,9 @@ set (enforced).
 ## Configuration reference
 
 Resolution order (highest first): environment variables (`LOCA_*`, `OPENAI_*`) →
-`./loca.toml` → `~/.config/loca/config.toml` → built-in defaults. Run `loca --init` for an
-annotated starter.
+`./loca.toml` → `~/.config/loca/config.toml` → built-in defaults. `loca --init` writes the
+user-global config for your machine; [`loca.toml.example`](../loca.toml.example) is the
+annotated reference for everything below.
 
 | Key | Default | Meaning |
 |---|---|---|

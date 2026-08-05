@@ -1,6 +1,6 @@
 ---
 name: artifact-design
-description: Design guidance for building a polished, self-contained HTML page meant to be looked at — a visual report, diagram, dashboard, landing page, slide, or data visualization. Use whenever you're about to write an .html file as a deliverable, or the user asks to "make it visual", "build a page/dashboard/diagram", or "make this look good".
+description: Design a polished, self-contained HTML page (report, dashboard, diagram, slide). Use for any .html deliverable.
 ---
 
 # Artifact design

@@ -42,3 +42,53 @@ def test_system_prompt_advertises_agents_security_and_delegation(make_agent):
     assert "explore" in sp and "plan" in sp and "general" in sp  # the named agents
     assert "delegat" in sp.lower()  # when-to-delegate guidance
     assert "malicious" in sp.lower()  # security principle
+
+
+def test_builtin_agents_carry_report_contracts(make_agent):
+    defs = {a.name: a for a in make_agent().agentdefs.all()}
+    # explore returns structured findings the main agent can act on directly.
+    assert "Findings:" in defs["explore"].body
+    assert "Relevant files:" in defs["explore"].body
+    assert "Open questions:" in defs["explore"].body
+    # general reports what changed and how it was verified, and stays in its lane.
+    for section in ("Changes:", "Verification:", "Assumptions:", "Not done:"):
+        assert section in defs["general"].body
+    assert "commit" in defs["general"].body  # no git state changes unless asked
+    assert "nested sub-agents" in defs["general"].body
+
+
+def test_claude_code_tool_names_map_to_loca_tools(make_agent, tmp_path):
+    # An agent file authored for Claude Code must not end up tool-less.
+    adir = tmp_path / ".loca" / "agents"
+    adir.mkdir(parents=True)
+    (adir / "reviewer.md").write_text(
+        "---\nname: reviewer\ndescription: claude-authored\n"
+        "tools: Read, Write, Edit, Grep, Glob, Bash, WebFetch, WebSearch, "
+        "TodoWrite, Task, NotebookEdit, LS\n---\nbody\n"
+    )
+    adef = make_agent().agentdefs.get("reviewer")
+    assert adef.tools == [
+        "read_file", "write_file", "edit_file", "grep", "glob", "run_shell",
+        "web_fetch", "web_search", "update_todos", "spawn_agent",
+        "edit_notebook", "list_dir",
+    ]
+
+
+def test_unknown_tool_names_are_exposed_for_validation(make_agent, tmp_path):
+    # The registry intersects the whitelist with real tools, so unknown names
+    # silently vanish — unknown_tools() lets the caller warn instead.
+    adir = tmp_path / ".loca" / "agents"
+    adir.mkdir(parents=True)
+    (adir / "odd.md").write_text(
+        "---\nname: odd\ndescription: d\ntools: Read, FrobnicateCode\n---\nbody\n"
+    )
+    agent = make_agent()
+    adef = agent.agentdefs.get("odd")
+    known = set(agent.registry.names())
+    assert adef.unknown_tools(known) == ["FrobnicateCode"]
+    assert "read_file" in adef.tools  # the known one still mapped and survives
+    # All-unknown is detectable: everything comes back, so the allowlist is empty.
+    from localagent.agentdefs import AgentDef
+
+    ghost = AgentDef(name="g", description="d", body="b", tools=["Nope", "AlsoNope"])
+    assert set(ghost.unknown_tools(known)) == set(ghost.tools)

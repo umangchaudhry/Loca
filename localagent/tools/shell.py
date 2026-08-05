@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import subprocess
+from types import SimpleNamespace
 from typing import Any
 
+from ..background import kill_tree, popen_kwargs
 from .base import Tool, ToolContext
 
 
@@ -15,9 +17,12 @@ def _run_shell(args: dict[str, Any], ctx: ToolContext) -> str:
 
     if ctx.permissions.plan_mode and not ctx.permissions.is_read_only(command):
         return (
-            "Blocked: plan mode is read-only. This command may change state. "
-            "Use read-only commands to investigate, then call present_plan and "
-            "wait for approval before running mutating commands."
+            "Blocked: plan mode is read-only, and this command may change state. "
+            "Investigate with the read_file / grep / glob tools, or with commands that "
+            "only read: ls, cat, head, tail, wc, grep, rg, diff, find (without -delete "
+            "or -exec), and git status/log/diff/show/blame/rev-parse. Note `sed`, `awk` "
+            "and `env` are NOT allowed here (sed -i and awk can write files, env can run "
+            "anything). Then call present_plan and wait for approval."
         )
 
     ok, reason = ctx.permissions.gate_shell(command)
@@ -25,18 +30,37 @@ def _run_shell(args: dict[str, Any], ctx: ToolContext) -> str:
         return reason or "Denied: command was not run."
 
     cwd = ctx.resolve(args.get("cwd", "."))
-    timeout = int(args.get("timeout", ctx.config.shell_timeout))
+    timeout = int(args.get("timeout") or ctx.config.shell_timeout)
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,  # an interactive command must fail, not eat the user's keys
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **popen_kwargs(),
+    )
     try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return f"Error: command timed out after {timeout}s."
+        # Kill the whole process group: terminating the shell alone left the real
+        # command (a dev server, a test runner) running untracked.
+        kill_tree(proc)
+        out, err = proc.communicate()
+        partial = "\n".join(
+            part for part in (
+                ("--- stdout so far ---\n" + out.rstrip()) if out else "",
+                ("--- stderr so far ---\n" + err.rstrip()) if err else "",
+            ) if part
+        )
+        return ctx.truncate(
+            f"Error: `{command}` timed out after {timeout}s and was killed (with its child "
+            "processes). If it is a long-running process such as a dev server or a watcher, "
+            "start it with run_background instead; otherwise pass a larger timeout.\n"
+            + (partial or "(no output before the timeout)")
+        )
+    proc = SimpleNamespace(returncode=proc.returncode, stdout=out, stderr=err)
 
     parts = [f"$ {command}", f"(exit code: {proc.returncode})"]
     if proc.stdout:

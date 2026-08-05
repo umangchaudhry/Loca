@@ -10,7 +10,6 @@ import types
 
 import pytest
 
-from localagent import llm
 from localagent.agent import MAX_API_RECOVERIES, MAX_CONTINUATIONS
 from localagent.llm import LLMClient
 

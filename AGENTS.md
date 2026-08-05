@@ -10,7 +10,12 @@ short — it costs context tokens on every turn.
 
 ## Conventions
 
-- (e.g. "Use 4-space indentation." "Run tests with `pytest -q`." "Never edit files under `vendor/`.")
+- Run tests with `pytest -q`; lint with `ruff check localagent tests`.
+- **Printing untrusted text**: Rich parses `[...]` as style markup, so model output, tool
+  arguments, file contents and exception messages must never be interpolated raw into a printed
+  f-string. Wrap them in `display.safe()`, hand them to Rich as `rich.text.Text` (Panels included
+  — Panel renders bare strings as markup), use `display.err_line(exc)` for errors, or print with
+  `markup=False`. `tests/test_markup_safety.py` sweeps the display paths.
 
 ## Preferences
 

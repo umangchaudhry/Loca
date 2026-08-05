@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+import httpx
 from openai import OpenAI
 
 from .config import Config, ModelSpec
@@ -56,6 +57,26 @@ def _is_transient(exc: Exception) -> bool:
     return "timeout" in name or "connection" in name
 
 
+def _is_connection_error(exc: Exception) -> bool:
+    """True only for connection/timeout-class failures — the server never
+    answered. A 500 from a LIVE server carries a status code and must NOT count:
+    restarting a healthy server because one request failed would drop 20+ GB of
+    loaded weights for nothing."""
+    if isinstance(getattr(exc, "status_code", None), int):
+        return False  # the server answered; it is alive
+    try:
+        from openai import APIConnectionError, APITimeoutError
+
+        if isinstance(exc, (APIConnectionError, APITimeoutError)):
+            return True
+    except Exception:
+        pass
+    if isinstance(exc, (ConnectionError, TimeoutError, httpx.TransportError)):
+        return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "connection" in name
+
+
 def reasoning_content_of(obj: Any) -> str | None:
     """Extract a model's reasoning text from an OpenAI-style message/delta. llama.cpp
     returns thinking in a non-standard ``reasoning_content`` field, which the SDK keeps
@@ -68,7 +89,26 @@ def reasoning_content_of(obj: Any) -> str | None:
     return rc
 
 
-def _normalize_message(msg: Any, finish_reason: str | None) -> SimpleNamespace:
+def _usage_of(resp: Any) -> SimpleNamespace | None:
+    """The response's token counts, when the server reports them.
+
+    These are the only ground truth about how big a prompt really was: local models
+    tokenize code far denser than the chars/4 rule of thumb, and a context budget
+    computed from the wrong ratio is a budget that overflows.
+    """
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return None
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    if prompt is None and completion is None:
+        return None
+    return SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion)
+
+
+def _normalize_message(
+    msg: Any, finish_reason: str | None, usage: SimpleNamespace | None = None
+) -> SimpleNamespace:
     """Flatten a message into a plain namespace carrying the choice's
     ``finish_reason``, so callers can detect a response cut off by max_tokens
     ("length") and continue it instead of silently truncating."""
@@ -77,6 +117,7 @@ def _normalize_message(msg: Any, finish_reason: str | None) -> SimpleNamespace:
         tool_calls=getattr(msg, "tool_calls", None) or None,
         reasoning_content=reasoning_content_of(msg),
         finish_reason=finish_reason,
+        usage=usage,
     )
 
 
@@ -91,9 +132,25 @@ class LLMClient:
         sampling: dict[str, Any] | None = None,
         max_retries: int = 2,
         retry_base_delay: float = 0.5,
+        request_timeout: float = 900.0,
+        report_usage: bool = False,
     ):
         self.base_url = base_url
-        self.client = OpenAI(base_url=base_url, api_key=api_key or "not-needed")
+        # max_retries=0: the SDK retries on its own by default (2), which MULTIPLIED
+        # with the retry loop below — up to 9 full local generations for one step,
+        # each of which can take a minute. Retries belong in one place.
+        # The read timeout has to be generous: a max-effort 16k-token generation on a
+        # 30B model legitimately runs for many minutes, and the SDK's 10-minute
+        # default would abandon (and retry) a response that was still coming.
+        self.client = OpenAI(
+            base_url=base_url,
+            api_key=api_key or "not-needed",
+            max_retries=0,
+            timeout=httpx.Timeout(
+                connect=10.0, read=max(30.0, float(request_timeout)), write=60.0, pool=10.0
+            ),
+        )
+        self.report_usage = report_usage
         self._model = model or None
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -157,7 +214,8 @@ class LLMClient:
         ``on_text(text, is_reasoning)`` receives streamed deltas as they arrive — the
         model's thinking (which llama.cpp surfaces in ``reasoning_content``) is flagged
         is_reasoning=True. ``reasoning`` carries per-request reasoning controls, e.g.
-        ``{"reasoning_effort": "high"}`` for gpt-oss; they're sent raw to the server.
+        ``{"chat_template_kwargs": {"reasoning_effort": "high"}}`` for gpt-oss
+        (llama.cpp feeds these to the chat template); they're merged into the body.
         ``max_tokens`` overrides the client default for this request (the agent scales
         it by effort — effort can change mid-session, so it can't be baked in here).
         """
@@ -178,9 +236,17 @@ class LLMClient:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
         if not stream:
+            # Non-streaming responses carry `usage` already; stream_options is only
+            # valid on a streaming request.
             resp = self._create(**kwargs)
             choice = resp.choices[0]
-            return _normalize_message(choice.message, getattr(choice, "finish_reason", None))
+            return _normalize_message(
+                choice.message, getattr(choice, "finish_reason", None), _usage_of(resp)
+            )
+        if self.report_usage:
+            # llama.cpp reports usage on the final streamed chunk when asked; other
+            # OpenAI-compatible servers may reject the option, so it is opt-in per tier.
+            kwargs["stream_options"] = {"include_usage": True}
         return self._chat_streaming(kwargs, on_text)
 
     def _chat_streaming(self, kwargs: dict[str, Any], on_text: Callable[[str, bool], None] | None) -> Any:
@@ -218,9 +284,12 @@ class LLMClient:
         except Exception:
             # Some servers reject streaming + tools; fall back to a normal call.
             # One-shot here — the outer loop owns transient retries.
-            resp = self.client.chat.completions.create(**kwargs)
+            fallback_kwargs = {k: v for k, v in kwargs.items() if k != "stream_options"}
+            resp = self.client.chat.completions.create(**fallback_kwargs)
             choice = resp.choices[0]
-            msg = _normalize_message(choice.message, getattr(choice, "finish_reason", None))
+            msg = _normalize_message(
+                choice.message, getattr(choice, "finish_reason", None), _usage_of(resp)
+            )
             if msg.reasoning_content:
                 emit(msg.reasoning_content, True)
             if msg.content:
@@ -228,7 +297,11 @@ class LLMClient:
             return msg
 
         finish_reason: str | None = None
+        usage: SimpleNamespace | None = None
         for chunk in stream:
+            chunk_usage = _usage_of(chunk)
+            if chunk_usage is not None:
+                usage = chunk_usage  # final chunk when stream_options asked for it
             if not chunk.choices:
                 continue
             fr = getattr(chunk.choices[0], "finish_reason", None)
@@ -267,6 +340,7 @@ class LLMClient:
             tool_calls=tool_calls or None,
             reasoning_content="".join(reasoning_parts) or None,
             finish_reason=finish_reason,
+            usage=usage,
         )
 
 
@@ -308,13 +382,21 @@ class ModelRegistry:
         tier = tier or self.default_tier()
         if tier not in self._specs:
             raise ValueError(f"Unknown model tier {tier!r}. Tiers: {self.tiers()}")
+        s = self._specs[tier]
+        c = self.config
+        base_url = s.base_url or c.base_url
+        if s.gguf and self.server_manager is not None:
+            # The cache must not be trusted for managed tiers: the server may have
+            # died since the client was built (its cached base_url would point at a
+            # corpse), and a respawn lands on a NEW port. Re-ensure on every call —
+            # a no-op when the server is alive and ready — and rebuild the client
+            # whenever the base_url moved.
+            base_url = self.server_manager.ensure(tier, s)
+            self.server_manager.mark_used(tier)
+            cached = self._clients.get(tier)
+            if cached is not None and cached.base_url != base_url:
+                self._clients.pop(tier, None)
         if tier not in self._clients:
-            s = self._specs[tier]
-            c = self.config
-            base_url = s.base_url or c.base_url
-            if s.gguf and self.server_manager is not None:
-                # Spawns if not already preloaded at startup; waits for the load.
-                base_url = self.server_manager.ensure(tier, s)
             temperature, sampling = self._sampling_for(s)
             self._clients[tier] = LLMClient(
                 base_url=base_url,
@@ -325,8 +407,37 @@ class ModelRegistry:
                 sampling=sampling,
                 max_retries=c.max_retries,
                 retry_base_delay=c.retry_base_delay,
+                request_timeout=c.request_timeout,
+                report_usage=bool(s.gguf),  # managed llama-servers support it
             )
         return self._clients[tier]
+
+    def handle_connection_error(self, tier: str | None, exc: Exception) -> bool:
+        """React to a request that failed against a MANAGED tier's server.
+
+        Returns True when a retry is worth it: the error was connection/timeout
+        class (the server never answered — it likely died or moved) and the
+        server is confirmed up again afterward (restarted if needed, on a new
+        port; the stale client is dropped so the next ``client()`` rebuilds it).
+
+        Returns False for anything else: unmanaged tiers, and errors where the
+        server DID answer (a 500 from a live server is a request problem, not a
+        server problem — restarting would throw away a loaded model for nothing).
+
+        May raise: when the server is crash-looping, the manager's bounded
+        restart gives up with a message naming the likely cause (out of memory)
+        and the fix (lower ``ctx`` for the tier / free memory) — that message
+        must reach the user, not be swallowed into a silent False.
+        """
+        tier = tier or self.default_tier()
+        spec = self._specs.get(tier)
+        if spec is None or not spec.gguf or self.server_manager is None:
+            return False
+        if not _is_connection_error(exc):
+            return False
+        self._clients.pop(tier, None)  # its base_url may be stale after a respawn
+        self.server_manager.ensure(tier, spec)  # restarts (bounded) if dead
+        return True
 
     def _sampling_for(self, s: ModelSpec) -> tuple[float, dict[str, Any]]:
         """Resolve (temperature, sampling) for a tier: explicit spec value wins,

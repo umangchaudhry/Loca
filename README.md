@@ -43,7 +43,8 @@ loca          # run Loca in the current folder
 `loca --init` (also `/init` from inside Loca) is the easy path — it picks models by your RAM.
 To choose manually instead, use `loca --pull <name>` (see the table below).
 
-> To remove Loca later: delete the repo, the `~/.loca` folder, and `~/.local/bin/loca`.
+> To remove Loca later: delete the repo, the `~/.loca` folder, the `~/.config/loca` config
+> folder, and `~/.local/bin/loca`.
 
 ---
 
@@ -91,8 +92,10 @@ before anything that changes your machine.** Type `/help` to see all commands.
 **The features you'll use most:**
 
 - **Permissions** — Loca asks before each command or file edit. `/mode allowlist` auto-runs
-  safe read-only commands and asks for the rest; `/mode auto` runs everything (use only in a
-  folder you don't mind losing).
+  a configurable allowlist of common dev commands (which by default includes `git`, `python`,
+  `npm`, and other tools that can run arbitrary code) and asks for the rest — a convenience,
+  not a sandbox; review and trim the `allowlist` in your config to taste. `/mode auto` runs
+  everything (use only in a folder you don't mind losing).
 - **Plan mode** (`/plan`) — Loca investigates read-only and proposes a step-by-step plan
   before changing anything. Great for larger tasks.
 - **Effort** (`/effort low|medium|high|max`) — how thoroughly Loca works: which model it
@@ -139,8 +142,10 @@ exits — handy in scripts.
 
 ## Configuration
 
-Loca works with **zero configuration**. To customize, run `loca --init` for a starter
-`loca.toml`, or set options globally in `~/.config/loca/config.toml`. The common ones are
+Loca works with **zero configuration**. `loca --init` writes a user-global config at
+`~/.config/loca/config.toml` (models + context sizes for your machine). To customize further,
+edit that file, or copy [`loca.toml.example`](loca.toml.example) to `loca.toml` in a project
+for per-project settings. The common ones are
 `permission_mode`, `effort`, and `models_dir`. You can also point Loca at a remote
 OpenAI-compatible server (LM Studio, Ollama, …) instead of local files. Full reference in
 the [tech specs](docs/TECH_SPECS.md#configuration-reference).

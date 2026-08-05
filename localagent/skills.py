@@ -21,6 +21,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+# The catalog is injected into EVERY request's system prompt, so long skill
+# descriptions are a per-request token tax. Cap each entry (word-safe).
+CATALOG_DESC_LIMIT = 120
+
+
+def _clip(text: str, limit: int = CATALOG_DESC_LIMIT) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:—-")
+    return cut + "…"
+
 
 @dataclass
 class Skill:
@@ -78,7 +89,7 @@ class SkillManager:
         return self._skills.get(name)
 
     def catalog(self) -> str:
-        """A short listing for the system prompt."""
+        """A short listing for the system prompt (descriptions capped)."""
         if not self._skills:
             return "(no skills installed)"
-        return "\n".join(f"- {s.name}: {s.description}" for s in self.all())
+        return "\n".join(f"- {s.name}: {_clip(s.description)}" for s in self.all())

@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import _thread
+from pathlib import Path
 from types import SimpleNamespace
 
 # Run "modes" cycled by Shift+Tab. Loca has two underlying concepts — the permission
@@ -30,6 +31,8 @@ BUILTIN_COMMANDS = {
     "models": "List local models + tiers", "model": "Switch the model",
     "skills": "List skills", "tools": "List tools", "memory": "Show project memory",
     "commands": "List custom commands", "mcp": "List MCP servers", "agents": "List sub-agents",
+    "doctor": "Diagnose model servers (memory, state, logs)",
+    "hooks": "List configured lifecycle hooks",
     "todos": "Show the task checklist", "compact": "Summarize older turns",
     "context": "Show context usage", "cost": "Show context usage",
     "save": "Save the conversation", "resume": "Resume a saved conversation",
@@ -72,8 +75,9 @@ def build_session(agent, console, *, input=None, output=None):
         from prompt_toolkit.application.current import get_app
         from prompt_toolkit.completion import Completer, Completion
         from prompt_toolkit.formatted_text import HTML
-        from prompt_toolkit.history import InMemoryHistory
+        from prompt_toolkit.history import FileHistory, InMemoryHistory
         from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.keys import Keys
         from prompt_toolkit.layout.containers import HSplit, Window
         from prompt_toolkit.layout.dimension import Dimension
         from prompt_toolkit.layout.layout import Layout
@@ -118,9 +122,13 @@ def build_session(agent, console, *, input=None, output=None):
             spacer = Window(height=Dimension(preferred=0, weight=1000))
             return Layout(HSplit([spacer, layout.container]), layout.current_window)
 
-    class SlashCompleter(Completer):
+    class LocaCompleter(Completer):
         def get_completions(self, document, complete_event):
             text = document.text_before_cursor
+            word_before = text.split()[-1] if text.split() and not text.endswith(" ") else ""
+            if word_before.startswith("@"):
+                yield from self._paths(word_before[1:])
+                return
             if not text.startswith("/") or " " in text:
                 return  # only complete the command token itself
             word = text[1:]
@@ -138,6 +146,33 @@ def build_session(agent, console, *, input=None, output=None):
                     yield Completion(name, start_position=-len(word), display=f"/{name}",
                                      display_meta=meta)
 
+        def _paths(self, partial: str):
+            """Complete @mentions against the workspace, so attaching a file is typed
+            once rather than remembered and retyped."""
+            skip = {".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache"}
+            base = agent.workspace
+            prefix = ""
+            if "/" in partial:
+                prefix, _, partial = partial.rpartition("/")
+                base = base / prefix
+                prefix += "/"
+            try:
+                entries = sorted(os.scandir(base), key=lambda e: (not e.is_dir(), e.name))
+            except OSError:
+                return
+            for entry in entries:
+                if entry.name.startswith(".") and not partial.startswith("."):
+                    continue
+                if entry.name in skip or not entry.name.startswith(partial):
+                    continue
+                suffix = "/" if entry.is_dir() else ""
+                yield Completion(
+                    prefix + entry.name + suffix,
+                    start_position=-len(partial) - len(prefix),
+                    display=entry.name + suffix,
+                    display_meta="dir" if entry.is_dir() else "file",
+                )
+
     def toolbar():
         # Rendered directly under the input line: the live bottom rule of the
         # input area (the rule above comes from _ruled_prompt in both the idle
@@ -147,11 +182,16 @@ def build_session(agent, console, *, input=None, output=None):
         mode = current_mode_label(agent)
         style = _MODE_STYLE.get(mode, "ansiwhite")
         if live_input_active():
-            state = "<ansimagenta>✻ working</ansimagenta> · "
-            hints = "enter queue message · shift+tab cycle · esc interrupt · ctrl-c exit"
+            state = f"<ansimagenta>{working_text()}</ansimagenta> · "
+            hints = "enter queue · shift+tab cycle · esc interrupt · ctrl-c cancel"
         else:
             state = ""
-            hints = "shift+tab cycle · esc interrupt · ctrl-c exit · / commands"
+            # Nothing is running at idle, so "esc interrupt" was advertising a key
+            # that does nothing.
+            hints = "shift+tab cycle · / commands · ctrl-c clear · enter send"
+        notice = getattr(session.loca, "notice", "") if getattr(session, "loca", None) else ""
+        if notice:
+            hints = f"{notice} · {hints}"
         try:
             from prompt_toolkit.application.current import get_app
 
@@ -170,6 +210,45 @@ def build_session(agent, console, *, input=None, output=None):
     def _(event):
         cycle_mode(agent)
         event.app.invalidate()  # refresh the toolbar
+
+    @kb.add("escape", "enter")  # Alt/Option+Enter
+    @kb.add("c-j")
+    def _(event):
+        event.current_buffer.insert_text("\n")
+
+    @kb.add("enter", eager=True)
+    def _(event):
+        # Pasting or typing a code block shouldn't submit halfway through it: an odd
+        # number of ``` fences means the block is still open.
+        buf = event.current_buffer
+        fences = sum(1 for line in buf.text.splitlines() if line.lstrip().startswith("```"))
+        if fences % 2 == 1:
+            buf.insert_text("\n")
+            return
+        buf.validate_and_handle()
+
+    @kb.add("c-o")
+    def _(event):
+        # Toggle the model's thinking mid-session: it's the difference between
+        # watching a weak model reason and drowning in it.
+        agent.config.show_reasoning = not agent.config.show_reasoning
+        session.loca.notice = (
+            "thinking shown" if agent.config.show_reasoning else "thinking hidden"
+        )
+        event.app.invalidate()
+
+    @kb.add(Keys.BracketedPaste)
+    def _(event):
+        # A big paste used to take over the screen and then get dumped verbatim into
+        # the transcript. Collapse it to a placeholder and keep the text aside.
+        data = event.data.replace("\r\n", "\n").replace("\r", "\n")
+        loca = session.loca
+        if len(data) > PASTE_COLLAPSE_CHARS or data.count("\n") >= PASTE_COLLAPSE_LINES:
+            loca.pastes.append(data)
+            marker = f"[pasted #{len(loca.pastes)}, {data.count(chr(10)) + 1} lines]"
+            event.current_buffer.insert_text(marker)
+        else:
+            event.current_buffer.insert_text(data)
 
     @kb.add("c-d")
     def _(event):
@@ -202,9 +281,43 @@ def build_session(agent, console, *, input=None, output=None):
         cycle_mode(agent)
         event.app.invalidate()
 
+    @turn_kb.add("c-c", eager=True)  # eager: beat prompt_toolkit's default (exit)
+    def _(event):
+        # Ctrl-C is muscle memory for "stop this", and it used to quit Loca outright,
+        # destroying an unsaved conversation. First press cancels the turn; a second
+        # press within DOUBLE_TAP_SECONDS exits.
+        ctrl = _ACTIVE
+        if not isinstance(ctrl, _LiveTurn):
+            return
+        now = time.monotonic()
+        if now - ctrl.last_ctrl_c < DOUBLE_TAP_SECONDS:
+            ctrl.exit_requested = True
+            event.app.exit()
+            return
+        ctrl.last_ctrl_c = now
+        ctrl.interrupt(hint="ctrl-c again to quit Loca")
+
     @turn_kb.add("c-d")
     def _(event):
         pass
+
+    @kb.add("c-c", eager=True)
+    def _(event):
+        # At idle: clear a typed line first (that is what the key means in a shell);
+        # quit only on a second press with nothing to clear.
+        buf = event.current_buffer
+        loca = session.loca
+        if buf.text:
+            buf.reset()
+            loca.notice = ""
+            return
+        now = time.monotonic()
+        if now - getattr(loca, "ctrl_c_at", 0.0) < DOUBLE_TAP_SECONDS:
+            event.app.exit(exception=KeyboardInterrupt())
+            return
+        loca.ctrl_c_at = now
+        loca.notice = "ctrl-c again to quit"
+        event.app.invalidate()
 
     # Blend into the terminal instead of prompt_toolkit's default grey blocks:
     # transparent backgrounds everywhere, dim meta text, and a reverse-video
@@ -221,9 +334,17 @@ def build_session(agent, console, *, input=None, output=None):
         "scrollbar.background": "bg:default",
         "scrollbar.button": "bg:ansibrightblack",
     })
+    # A file history so "what did I ask last time?" survives a restart. Falls back
+    # to memory if ~/.loca isn't writable.
+    try:
+        history_path = Path.home() / ".loca" / "history"
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        history = FileHistory(str(history_path))
+    except Exception:
+        history = InMemoryHistory()
     session = InputSession(
-        history=InMemoryHistory(),
-        completer=SlashCompleter(),
+        history=history,
+        completer=LocaCompleter(),
         complete_while_typing=True,
         key_bindings=kb,
         bottom_toolbar=toolbar,
@@ -233,8 +354,28 @@ def build_session(agent, console, *, input=None, output=None):
     )
     # prompt() kwargs persist on the session, so idle and turn prompts must
     # each re-pass their own key bindings every call; stash both sets here.
-    session.loca = SimpleNamespace(idle_kb=kb, turn_kb=turn_kb)
+    session.loca = SimpleNamespace(
+        idle_kb=kb, turn_kb=turn_kb, notice="", ctrl_c_at=0.0, pastes=[]
+    )
     return session
+
+
+# A paste bigger than either of these is collapsed to a placeholder in the input line
+# and expanded again on submit (expand_pastes).
+PASTE_COLLAPSE_CHARS = 800
+PASTE_COLLAPSE_LINES = 10
+
+
+def expand_pastes(session, text: str) -> str:
+    """Put collapsed paste bodies back before the model sees the message."""
+    loca = getattr(session, "loca", None) if session is not None else None
+    if loca is None or not getattr(loca, "pastes", None):
+        return text
+    for index, body in enumerate(loca.pastes, start=1):
+        marker = f"[pasted #{index}, {body.count(chr(10)) + 1} lines]"
+        text = text.replace(marker, body)
+    loca.pastes.clear()
+    return text
 
 
 # Dim guide text shown inside the empty input line (vanishes on first keystroke).
@@ -339,9 +480,10 @@ class _TurnInterrupt:
     the terminal in raw input mode and reading keys on a background thread. Can be
     paused (restoring normal terminal) while other code needs to prompt the user."""
 
-    def __init__(self, fd, old_attrs):
+    def __init__(self, fd, old_attrs, on_cancel=None):
         import termios
 
+        self.on_cancel = on_cancel
         self._termios = termios
         self.fd = fd
         self.old = old_attrs
@@ -390,6 +532,11 @@ class _TurnInterrupt:
                     except Exception:
                         break
                 self.action = "interrupt"
+                if self.on_cancel is not None:
+                    try:
+                        self.on_cancel()
+                    except Exception:
+                        pass
                 _thread.interrupt_main()
                 return
             if ch == b"\x03":  # Ctrl-C
@@ -398,7 +545,7 @@ class _TurnInterrupt:
                 return
 
 
-def run_turn_interruptible(run_fn, console) -> str:
+def run_turn_interruptible(run_fn, console, on_cancel=None) -> str:
     """Run ``run_fn()`` (a turn) so Esc interrupts it and Ctrl-C exits. Returns
     'ok' or 'interrupted'; raises ReplExit on Ctrl-C. Plain call when not a TTY.
 
@@ -416,7 +563,7 @@ def run_turn_interruptible(run_fn, console) -> str:
 
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
-    ctrl = _TurnInterrupt(fd, old)
+    ctrl = _TurnInterrupt(fd, old, on_cancel=on_cancel)
     _ACTIVE = ctrl
     try:
         ctrl.set_raw()
@@ -447,6 +594,45 @@ def run_turn_interruptible(run_fn, console) -> str:
 # worker's output is routed above the prompt via prompt_toolkit's StdoutProxy.
 
 TURN_PLACEHOLDER = "✻ working — type here to queue the next message"
+
+# How long a second Ctrl-C still counts as "I meant it" (quit rather than cancel).
+DOUBLE_TAP_SECONDS = 2.0
+
+
+# Live state of the running turn, rendered into the toolbar twice a second. Plain
+# attribute writes from the worker thread: the GIL makes them atomic, and a stale
+# read is worth less than a lock on the hot path.
+TURN = SimpleNamespace(started=0.0, phase="", tokens=0)
+
+
+def turn_begin() -> None:
+    TURN.started = time.monotonic()
+    TURN.phase = "thinking"
+    TURN.tokens = 0
+
+
+def turn_phase(phase: str) -> None:
+    TURN.phase = phase
+
+
+def turn_tokens(delta: int) -> None:
+    TURN.tokens += max(0, delta)
+
+
+def working_text(turn=TURN, now: float | None = None) -> str:
+    """"✻ thinking · 12s · 21 tok/s" — the answer to "is it alive?".
+
+    Local models take tens of seconds per response, and the Rich spinner is
+    unreachable while the live input area owns the screen, so without this the
+    terminal simply looks frozen."""
+    if not turn.started:
+        return "✻ working"
+    elapsed = max(0.0, (now if now is not None else time.monotonic()) - turn.started)
+    parts = [f"✻ {turn.phase or 'working'}", f"{int(elapsed)}s"]
+    if turn.tokens:
+        parts.append(f"{turn.tokens} tok")
+        parts.append(f"{turn.tokens / max(elapsed, 0.5):.0f} tok/s")
+    return " · ".join(parts)
 
 _TURN_DONE = "__loca_turn_done__"
 _TURN_SUSPEND = "__loca_turn_suspend__"
@@ -525,7 +711,7 @@ class _LiveTurn:
     suspend_interrupt() work with either controller.
     """
 
-    def __init__(self, session, console):
+    def __init__(self, session, console, on_cancel=None):
         self.session = session
         self.console = console
         self.queued: list[str] = []  # messages typed while the turn ran
@@ -534,6 +720,12 @@ class _LiveTurn:
         self.done = threading.Event()
         self.abandoned = False  # main thread left (Ctrl-C) — stop waiting on it
         self.interrupted = False
+        self.exit_requested = False  # ctrl-c pressed twice: quit after this turn
+        self.last_ctrl_c = 0.0
+        # Called on interrupt so the session can stop its sub-agents too: the async
+        # exception only ever reached the thread running the turn, and a fan-out
+        # kept every worker going.
+        self.on_cancel = on_cancel
         self.worker: threading.Thread | None = None
         self._suspend_lock = threading.Lock()  # serialize concurrent pause()rs
         self._suspend_req = threading.Event()
@@ -551,7 +743,9 @@ class _LiveTurn:
                 self.console.print("\n[yellow]⎿ Interrupted.[/yellow]")
             except Exception as exc:  # mirror the REPL loop's error report
                 self.status = "error"
-                self.console.print(f"[red]Error: {type(exc).__name__}: {exc}[/red]")
+                from .display import err_line
+
+                self.console.print(err_line(exc))
             finally:
                 self.done.set()
                 # Keep nudging until the main thread confirms: a single nudge
@@ -599,18 +793,38 @@ class _LiveTurn:
         except Exception:
             pass
 
-    def interrupt(self) -> None:
-        """Esc: stop the turn but keep the session (called from a key binding)."""
-        if self.interrupted or self.worker is None or not self.worker.is_alive():
+    def interrupt(self, hint: str = "esc again to force") -> None:
+        """Stop the turn but keep the session (called from a key binding).
+
+        A worker blocked reading the model socket cannot see an async exception until
+        the next token arrives, so a second press escalates: the in-flight HTTP
+        response is closed, which unblocks the read immediately."""
+        if self.worker is None or not self.worker.is_alive():
+            return
+        if self.interrupted:  # second press: stop waiting politely
+            from . import streams
+
+            closed = streams.cancel_all()
+            self.console.print(
+                f"[yellow]⎿ Forcing the model request to stop ({closed} closed)…[/yellow]"
+                if closed
+                else "[yellow]⎿ Still stopping…[/yellow]"
+            )
+            self._raise_in_worker()
             return
         self.interrupted = True
+        if self.on_cancel is not None:
+            try:
+                self.on_cancel()
+            except Exception:
+                pass
         if self.queued:
             self.console.print(
                 f"(discarded {len(self.queued)} queued message(s))",
                 style="dim", markup=False, highlight=False,
             )
             self.queued.clear()
-        self.console.print("[yellow]⎿ Interrupting…[/yellow]")
+        self.console.print(f"[yellow]⎿ Interrupting… ({hint})[/yellow]")
         self._raise_in_worker()
 
     def _raise_in_worker(self) -> None:
@@ -640,7 +854,12 @@ class _LiveTurn:
                 break
             try:
                 self._prompt_once()
-            except KeyboardInterrupt:  # Ctrl-C
+            except KeyboardInterrupt:  # a raw Ctrl-C that reached the prompt app
+                self.abandoned = True
+                self._main_ack.set()
+                self._raise_in_worker()
+                raise ReplExit()
+            if self.exit_requested:  # ctrl-c twice
                 self.abandoned = True
                 self._main_ack.set()
                 self._raise_in_worker()
@@ -659,27 +878,29 @@ class _LiveTurn:
                 placeholder=[("class:placeholder", TURN_PLACEHOLDER)],
                 key_bindings=loca.turn_kb,
                 default=self.draft,
+                refresh_interval=0.5,  # so the toolbar's clock actually moves
             )
         finally:
             self.session.app.erase_when_done = False
             self.draft = self.session.default_buffer.text
 
 
-def run_turn_live(session, run_fn, console) -> _LiveTurn | None:
+def run_turn_live(session, run_fn, console, on_cancel=None) -> _LiveTurn | None:
     """Run a turn with the input area kept live: output streams above the
     prompt, typing queues messages, Shift+Tab changes mode, Esc interrupts,
     Ctrl-C exits (ReplExit). Returns the finished _LiveTurn (.queued / .draft /
     .status), or None when the fallback path ran (no session / no TTY)."""
     global _ACTIVE
     if session is None or getattr(session, "loca", None) is None or not sys.stdin.isatty():
-        run_turn_interruptible(run_fn, console)
+        run_turn_interruptible(run_fn, console, on_cancel=on_cancel)
         return None
 
     from prompt_toolkit.patch_stdout import StdoutProxy
 
     proxy = StdoutProxy(raw=True)
     writer = _CompleteLineWriter(proxy)
-    ctrl = _LiveTurn(session, console)
+    turn_begin()
+    ctrl = _LiveTurn(session, console, on_cancel=on_cancel)
     old_out, old_err = sys.stdout, sys.stderr
     _ACTIVE = ctrl
     sys.stdout = writer  # Rich resolves sys.stdout dynamically → output goes

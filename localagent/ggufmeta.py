@@ -1,0 +1,176 @@
+"""Minimal pure-stdlib GGUF header reader.
+
+Reads just enough of a .gguf file's metadata to size things honestly:
+
+* ``general.architecture`` — needed to resolve the per-arch keys below
+* ``<arch>.context_length`` — the model's trained context (the true ceiling
+  for ``-c``; assuming 131072 for every model over-allocates KV for models
+  trained shorter and silently truncates hopes for models trained longer)
+* ``<arch>.block_count``, ``<arch>.attention.head_count(_kv)``,
+  ``<arch>.attention.key_length`` / ``value_length``, ``<arch>.embedding_length``
+  — the real KV-cache geometry, replacing the one-size-fits-all
+  bytes-per-token constant in hardware.py
+
+Every entry point returns ``{}`` on any parse problem (truncated file, not a
+GGUF, unsupported version, garbage) — callers always have a heuristic fallback.
+"""
+
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+from typing import Any, BinaryIO
+
+_MAGIC = b"GGUF"
+
+# GGUF value types -> (struct format, size). Strings and arrays are special-cased.
+_SCALAR_FMT: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),   # UINT8
+    1: ("<b", 1),   # INT8
+    2: ("<H", 2),   # UINT16
+    3: ("<h", 2),   # INT16
+    4: ("<I", 4),   # UINT32
+    5: ("<i", 4),   # INT32
+    6: ("<f", 4),   # FLOAT32
+    7: ("<?", 1),   # BOOL
+    10: ("<Q", 8),  # UINT64
+    11: ("<q", 8),  # INT64
+    12: ("<d", 8),  # FLOAT64
+}
+_T_STRING = 8
+_T_ARRAY = 9
+
+_MAX_KV_COUNT = 65536       # a sane header has a few hundred entries
+_MAX_STRING = 1 << 16       # metadata strings we care about are short
+_MAX_NUM_ARRAY = 512        # read small numeric arrays (e.g. per-layer kv heads)
+_MAX_STR_ARRAY = 64         # read tiny string arrays; skip/bail on vocab-sized ones
+_BAIL_ARRAY = 10_000        # a string array this big is tokenizer data: stop reading
+
+
+class _Stop(Exception):
+    """Raised internally to stop parsing and return what was collected so far."""
+
+
+def _u32(f: BinaryIO) -> int:
+    return struct.unpack("<I", _exactly(f, 4))[0]
+
+
+def _u64(f: BinaryIO) -> int:
+    return struct.unpack("<Q", _exactly(f, 8))[0]
+
+
+def _exactly(f: BinaryIO, n: int) -> bytes:
+    data = f.read(n)
+    if len(data) != n:
+        raise EOFError("truncated gguf header")
+    return data
+
+
+def _string(f: BinaryIO) -> str:
+    n = _u64(f)
+    if n > _MAX_STRING:
+        raise _Stop  # not a plausible metadata string
+    return _exactly(f, n).decode("utf-8", errors="replace")
+
+
+def _value(f: BinaryIO, vtype: int) -> Any:
+    if vtype in _SCALAR_FMT:
+        fmt, size = _SCALAR_FMT[vtype]
+        return struct.unpack(fmt, _exactly(f, size))[0]
+    if vtype == _T_STRING:
+        return _string(f)
+    if vtype == _T_ARRAY:
+        elem_type = _u32(f)
+        count = _u64(f)
+        if elem_type in _SCALAR_FMT:
+            _, size = _SCALAR_FMT[elem_type]
+            if count <= _MAX_NUM_ARRAY:
+                fmt = "<" + _SCALAR_FMT[elem_type][0][1] * count
+                return list(struct.unpack(fmt, _exactly(f, size * count)))
+            f.seek(size * count, 1)  # skip big numeric arrays cheaply
+            return None
+        if elem_type == _T_STRING:
+            if count > _BAIL_ARRAY:
+                # Vocab-sized tokenizer data: nothing we want comes after it in
+                # practice, and iterating it is the slow path. Stop here.
+                raise _Stop
+            out = [_string(f) for _ in range(min(count, _MAX_STR_ARRAY))]
+            for _ in range(count - len(out)):
+                _string(f)
+            return out if count <= _MAX_STR_ARRAY else None
+        raise _Stop  # nested arrays / unknown element type: can't skip safely
+    raise _Stop  # unknown value type: byte offsets are lost from here on
+
+
+# The metadata this module exists to fetch. Once all of these are present the
+# parse stops early (before the huge tokenizer arrays).
+_WANTED_SUFFIXES = (
+    "context_length",
+    "block_count",
+    "embedding_length",
+    "attention.head_count",
+    "attention.head_count_kv",
+    "attention.key_length",
+    "attention.value_length",
+)
+
+
+def read_metadata(path: str | Path) -> dict[str, Any]:
+    """The GGUF header's metadata KVs (best-effort). ``{}`` on any problem."""
+    out: dict[str, Any] = {}
+    try:
+        with open(path, "rb") as f:
+            if _exactly(f, 4) != _MAGIC:
+                return {}
+            version = _u32(f)
+            if version < 2 or version > 3:
+                return {}  # v1 used 32-bit counts; refuse rather than misread
+            _u64(f)  # tensor count (unused)
+            n_kv = _u64(f)
+            if n_kv > _MAX_KV_COUNT:
+                return {}
+            wanted: set[str] | None = None
+            for _ in range(n_kv):
+                key = _string(f)
+                vtype = _u32(f)
+                val = _value(f, vtype)
+                if val is not None:
+                    out[key] = val
+                if wanted is None and "general.architecture" in out:
+                    arch = out["general.architecture"]
+                    wanted = {f"{arch}.{s}" for s in _WANTED_SUFFIXES}
+                if wanted is not None and wanted.issubset(out.keys()):
+                    break  # everything we care about is in hand
+    except _Stop:
+        pass  # partial read: return what was collected
+    except Exception:
+        return {}
+    return out
+
+
+def model_meta(path: str | Path) -> dict[str, Any]:
+    """Normalized sizing metadata for a model file. ``{}`` if unreadable.
+
+    Keys (present only when the header carries them): ``architecture``,
+    ``context_length``, ``block_count``, ``embedding_length``, ``head_count``,
+    ``head_count_kv``, ``key_length``, ``value_length``.
+    """
+    md = read_metadata(path)
+    arch = md.get("general.architecture")
+    if not isinstance(arch, str) or not arch:
+        return {}
+    out: dict[str, Any] = {"architecture": arch}
+    fields = {
+        "context_length": "context_length",
+        "block_count": "block_count",
+        "embedding_length": "embedding_length",
+        "head_count": "attention.head_count",
+        "head_count_kv": "attention.head_count_kv",
+        "key_length": "attention.key_length",
+        "value_length": "attention.value_length",
+    }
+    for name, suffix in fields.items():
+        val = md.get(f"{arch}.{suffix}")
+        if val is not None:
+            out[name] = val
+    return out

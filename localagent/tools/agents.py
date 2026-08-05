@@ -7,6 +7,7 @@ from typing import Any
 
 from rich.panel import Panel
 from rich.prompt import Prompt
+from rich.text import Text
 
 from .base import Tool, ToolContext
 
@@ -43,9 +44,16 @@ def _set_model(args: dict[str, Any], ctx: ToolContext) -> str:
     cfg = ctx.config
     if core is None:
         return "Error: model configuration is not available in this context."
+    wants_change = any(args.get(k) for k in ("default_tier", "routing_mode", "effort"))
+    if wants_change and core.current_depth() > 0:
+        return (
+            "Error: sub-agents cannot change the session's model, routing, or effort — "
+            "those belong to the main agent. Do the task on the tier you were given."
+        )
 
-    # No args => report current state.
-    if not args.get("default_tier") and not args.get("routing_mode"):
+    # No args => report current state. (`effort` counts: asking to change only the
+    # effort used to fall into this branch and silently report state instead.)
+    if not wants_change:
         return (
             f"default_tier={core.models.default_tier()}, "
             f"routing_mode={cfg.routing_mode}, "
@@ -85,7 +93,17 @@ def _present_plan(args: dict[str, Any], ctx: ToolContext) -> str:
     plan = args.get("plan", "").strip()
     if not plan:
         return "Error: 'plan' is required."
-    ctx.console.print(Panel(plan, title="Proposed plan", border_style="green"))
+    # Approving a plan turns plan mode OFF for the whole session. A sub-agent must not
+    # be able to do that: the user put the session in plan mode, and a delegated
+    # worker presenting its own plan would unlock write access behind their back.
+    if ctx.core is not None and ctx.core.current_depth() > 0:
+        return (
+            "Error: only the main agent may present a plan. Return your proposed plan "
+            "as plain text in your report; the main agent will present it."
+        )
+    # Text(), not a bare string: Panel renders strings as Rich markup, so a plan
+    # mentioning "[/yellow]" would raise instead of reaching the user.
+    ctx.console.print(Panel(Text(plan), title="Proposed plan", border_style="green"))
     core = ctx.core
     if not sys.stdin.isatty():
         return (
@@ -144,7 +162,7 @@ def _ask_user(args: dict[str, Any], ctx: ToolContext) -> str:
         else []
     )
 
-    ctx.console.print(Panel(question, title="Question for you", border_style="cyan"))
+    ctx.console.print(Panel(Text(question), title="Question for you", border_style="cyan"))
     from .. import repl  # arrow-key menu; suspend the Esc listener while prompting
 
     answer = ""
@@ -156,7 +174,7 @@ def _ask_user(args: dict[str, Any], ctx: ToolContext) -> str:
             return "The user dismissed the question without answering. Proceed with your best judgment."
         if choice < len(options):
             answer = options[choice]
-            ctx.console.print(f"[cyan]→ {answer}[/cyan]")
+            ctx.console.print(Text(f"→ {answer}", style="cyan"))
             return f"The user chose: {answer}"
         # "Other" selected — fall through to free-text entry.
 
@@ -171,6 +189,11 @@ def _update_todos(args: dict[str, Any], ctx: ToolContext) -> str:
     core = ctx.core
     if core is None:
         return "Error: todos unavailable in this context."
+    if core.current_depth() > 0:
+        return (
+            "Error: the checklist belongs to the main agent — a sub-agent writing to it "
+            "would erase the main plan. Summarize your progress in your final report."
+        )
     items = args.get("todos")
     if not isinstance(items, list):
         return "Error: 'todos' must be a list of {content, status} objects."
@@ -184,7 +207,7 @@ def _update_todos(args: dict[str, Any], ctx: ToolContext) -> str:
     marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
     lines = [f"{marks.get(t['status'], '[ ]')} {t['content']}" for t in cleaned]
     rendered = "\n".join(lines) or "(empty)"
-    ctx.console.print(Panel(rendered, title="To-dos", border_style="blue"))
+    ctx.console.print(Panel(Text(rendered), title="To-dos", border_style="blue"))
     return "Todos updated:\n" + rendered
 
 

@@ -6,7 +6,7 @@
 #   3. a `loca` command on your PATH (~/.local/bin/loca)
 #   4. the models folder (~/.loca/models)
 #
-# Re-runnable (idempotent). After it finishes:  loca --pull qwen3-coder-30b  &&  loca
+# Re-runnable (idempotent). After it finishes:  loca --pull qwen3.6-35b  &&  loca
 #
 set -euo pipefail
 
@@ -27,7 +27,7 @@ echo "    python3: $(python3 --version)"
 # 2. venv + editable package ----------------------------------------------
 python3 -m venv "$PKG/.venv"
 "$PKG/.venv/bin/pip" install -q --upgrade pip
-"$PKG/.venv/bin/pip" install -q -e "$PKG"
+"$PKG/.venv/bin/pip" install -q -e "$PKG[web,pdf]"
 echo "✓ Loca installed (isolated venv at $PKG/.venv)"
 
 # 3. llama-server (runs local .gguf models) -------------------------------
@@ -63,8 +63,8 @@ cat <<'EOF'
 
 Done ✓  Next steps:
   1. Get a model (pick for your RAM; downloads from Hugging Face):
-       loca --pull qwen3-coder-30b     # ~18GB · best all-round, fits 32GB+
-       loca --pull gpt-oss-20b         # ~12GB · fast tier
+       loca --pull qwen3.6-35b         # ~22GB · best all-round, needs 48GB+
+       loca --pull gpt-oss-20b         # ~12GB · fast tier, fits 32GB+
      …or just drop any .gguf into ~/.loca/models yourself.
   2. See what's available:   loca --models
   3. Start it:               loca

@@ -28,17 +28,35 @@ from rich.prompt import Prompt
 
 from .config import Config
 
-# Shell metacharacters that chain or redirect commands.
-_CHAINING = re.compile(r"[;&|]|\$\(|`|>|<|\bsudo\b")
+# Shell metacharacters that chain or redirect commands. A NEWLINE counts: `sh -c`
+# runs "ls\nrm -rf build" as two commands, and without \n here that whole string
+# classified as the read-only `ls` — passing both plan mode and the allowlist.
+_CHAINING = re.compile(r"[;&|<>\n\r]|\$\(|\$\{|`|\bsudo\b")
 
-_READONLY_BINS = {
-    "ls", "pwd", "cat", "head", "tail", "wc", "echo", "date", "whoami",
-    "grep", "rg", "find", "tree", "stat", "file", "which", "type", "jq",
-    "env", "uname", "du", "df", "ps", "diff", "cut", "sort", "uniq", "awk", "sed",
+# An inline environment assignment prefix ("FOO=bar cmd") hides the real binary.
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+# Binaries that only read — mapped to argument prefixes that make them WRITE.
+# Deliberately absent (they can mutate or execute in ways no flag check can catch):
+#   sed  — `sed -i` edits in place
+#   awk  — `print > file`, `system()`
+#   env  — `env rm -rf x` executes anything
+# They still work; they just ask for permission like any other command.
+_READONLY_BINS: dict[str, tuple[str, ...]] = {
+    "ls": (), "pwd": (), "cat": (), "head": (), "tail": (), "wc": (), "echo": (),
+    "date": (), "whoami": (), "grep": (), "rg": (), "stat": (), "file": (),
+    "which": (), "type": (), "jq": (), "uname": (), "du": (), "df": (), "ps": (),
+    "diff": (), "cut": (), "uniq": (),
+    "find": ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls", "-fprintf"),
+    "sort": ("-o", "--output"),
+    "tree": ("-o",),
 }
+# git subcommands that only report. `branch`, `tag`, `remote` and `reflog` are NOT
+# here: `git branch -D main` deletes, `git tag -d` deletes, `git remote add` writes
+# config, `git reflog expire --expire=now` destroys reflogs.
 _READONLY_GIT = {
-    "status", "log", "diff", "show", "branch", "ls-files", "blame",
-    "describe", "rev-parse", "shortlog", "reflog", "remote", "tag",
+    "status", "log", "diff", "show", "ls-files", "blame", "describe",
+    "rev-parse", "shortlog", "grep", "ls-remote", "cherry", "cat-file",
 }
 
 _ALIASES = {
@@ -49,13 +67,36 @@ _ALIASES = {
 
 class PermissionRules:
     def __init__(self, allow: list[str], deny: list[str], ask: list[str]):
-        self._allow = [r for r in (self._parse(x) for x in allow) if r]
-        self._deny = [r for r in (self._parse(x) for x in deny) if r]
-        self._ask = [r for r in (self._parse(x) for x in ask) if r]
+        self.invalid: list[str] = []
+        self._allow = self._parse_all(allow)
+        self._deny = self._parse_all(deny)
+        self._ask = self._parse_all(ask)
+
+    def _parse_all(self, rules: list[str]) -> list[tuple[str, str | None]]:
+        parsed = []
+        for raw in rules:
+            rule = self._parse(raw)
+            if rule is None:
+                # A rule that doesn't parse used to vanish silently, so a user could
+                # believe they had denied something they hadn't.
+                self.invalid.append(raw)
+            else:
+                parsed.append(rule)
+        return parsed
+
+    def add(self, bucket: str, rule: str) -> bool:
+        """Add a rule at runtime (the "always allow" answer). True if it parsed."""
+        parsed = self._parse(rule)
+        if parsed is None:
+            return False
+        {"allow": self._allow, "deny": self._deny, "ask": self._ask}[bucket].append(parsed)
+        return True
 
     @staticmethod
     def _parse(rule: str) -> tuple[str, str | None] | None:
-        m = re.match(r"^\s*([A-Za-z_*]+)\s*(?:\((.*)\))?\s*$", rule)
+        # Digits, hyphens and '*' are allowed in the tool part: MCP tool names look
+        # like mcp__github2__create_pr, and were silently dropped by the old pattern.
+        m = re.match(r"^\s*([A-Za-z0-9_*?\[\]-]+)\s*(?:\((.*)\))?\s*$", rule)
         if not m:
             return None
         tool = m.group(1)
@@ -65,7 +106,9 @@ class PermissionRules:
     def evaluate(self, tool_name: str, target: str) -> str | None:
         for bucket, name in ((self._deny, "deny"), (self._ask, "ask"), (self._allow, "allow")):
             for tool, pat in bucket:
-                if tool not in ("*", tool_name):
+                # The tool part may itself be a glob, so a whole MCP server can be
+                # covered with one rule: deny_rules = ["mcp__github__*"].
+                if tool not in ("*", tool_name) and not fnmatch(tool_name, tool):
                     continue
                 if pat is None or fnmatch(target or "", pat):
                     return name
@@ -77,10 +120,20 @@ class PermissionManager:
         self.config = config
         self.console = console
         self.workspace = (workspace or Path(config.workspace)).expanduser().resolve()
-        self._session_allow: set[str] = set()
+        # Directories the user approved reading outside the workspace, so one
+        # approval covers the files next to it instead of prompting per file.
+        self._session_read_ok: set[str] = set()
         self.plan_mode: bool = config.plan_mode
         self.io_lock: threading.RLock = threading.RLock()
-        self.rules = PermissionRules(config.allow_rules, config.deny_rules, config.ask_rules)
+        # Config rules plus the ones the user persisted by answering "always" before.
+        from .settings import load_permission_rules
+
+        saved = load_permission_rules(self.workspace)
+        self.rules = PermissionRules(
+            list(config.allow_rules) + saved.get("allow", []),
+            list(config.deny_rules) + saved.get("deny", []),
+            list(config.ask_rules) + saved.get("ask", []),
+        )
 
     @property
     def mode(self) -> str:
@@ -94,27 +147,40 @@ class PermissionManager:
         self.config.permission_mode = mode
 
     # -- shell classification -------------------------------------------
-    def _binary_of(self, command: str) -> str | None:
+    def _tokens(self, command: str) -> list[str] | None:
         try:
-            tokens = shlex.split(command)
+            return shlex.split(command)
         except ValueError:
             return None
-        return tokens[0] if tokens else None
+
+    def _binary_of(self, command: str) -> str | None:
+        tokens = self._tokens(command)
+        if not tokens:
+            return None
+        # "FOO=bar rm -rf x" — the first token is an assignment, not the program.
+        if _ENV_ASSIGN.match(tokens[0]):
+            return None
+        return tokens[0]
 
     def is_read_only(self, command: str) -> bool:
+        """True only for commands that cannot change anything.
+
+        This gate decides two things: what plan mode allows, and (in ask mode) what
+        runs without interrupting the user. Both make it a security boundary, so it
+        errs toward False — an unclassifiable command just gets a prompt."""
         if _CHAINING.search(command):
             return False
-        binary = self._binary_of(command)
-        if binary is None:
+        tokens = self._tokens(command)
+        if not tokens or _ENV_ASSIGN.match(tokens[0]):
             return False
+        binary = tokens[0]
         if binary in _READONLY_BINS:
-            return True
+            forbidden = _READONLY_BINS[binary]
+            return not any(t.startswith(f) for t in tokens[1:] for f in forbidden)
         if binary == "git":
-            try:
-                tokens = shlex.split(command)
-            except ValueError:
-                return False
-            return len(tokens) >= 2 and tokens[1] in _READONLY_GIT
+            # `git -c core.pager='!sh -c ...' log` can execute arbitrary code, so any
+            # global option before the subcommand disqualifies the command.
+            return len(tokens) >= 2 and not tokens[1].startswith("-") and tokens[1] in _READONLY_GIT
         return False
 
     def _is_allowlisted(self, command: str) -> bool:
@@ -123,7 +189,7 @@ class PermissionManager:
         binary = self._binary_of(command)
         if binary is None:
             return False
-        return binary in set(self.config.allowlist) or binary in self._session_allow
+        return binary in set(self.config.allowlist)
 
     def _within_workspace(self, path: Path) -> bool:
         try:
@@ -139,58 +205,203 @@ class PermissionManager:
         if decision == "allow":
             return True, None
         if decision == "ask":
-            return self._ask_shell(command)
+            return self._ask_shell(command)  # an explicit ask rule always prompts
         if self.mode == "auto":
+            return True, None
+        # Commands that cannot change anything run without interrupting the user: a
+        # prompt for `ls` or `git status` trains people to approve without reading,
+        # which is worse than not asking. Rules above still override this.
+        if self.is_read_only(command):
             return True, None
         if self.mode == "allowlist" and self._is_allowlisted(command):
             return True, None
         return self._ask_shell(command)
 
-    def gate_path(self, tool_name: str, path: Path, action: str) -> tuple[bool, str | None]:
+    def gate_path(
+        self, tool_name: str, path: Path, action: str, force_ask: bool = False
+    ) -> tuple[bool, str | None]:
+        """Gate a file-changing action. ``force_ask`` always prompts unless an
+        explicit allow rule matches — used for deletion, which no permission mode
+        should perform silently."""
         decision = self.rules.evaluate(tool_name, str(path))
         if decision == "deny":
             return False, f"Blocked by a deny rule ({tool_name})."
         if decision == "allow":
             return True, None
         outside = self.config.restrict_to_workspace and not self._within_workspace(path)
-        if outside or decision == "ask" or self.mode == "ask":
+        if force_ask or outside or decision == "ask" or self.mode == "ask":
             note = "  [bold red](outside workspace)[/bold red]" if outside else ""
-            ok = self._prompt(f"Allow file change?\n  [bold]{escape(action)}[/bold]{note}")
-            return ok, (None if ok else "Denied by user.")
+            return self._decide(
+                f"Allow file change?\n  [bold]{escape(action)}[/bold]{note}",
+                rule=_path_rule(tool_name, path),
+            )
         return True, None  # allowlist / auto, inside workspace, no ask rule
 
+    def gate_move(self, src: Path, dst: Path, action: str) -> tuple[bool, str | None]:
+        """Gate a move by BOTH endpoints.
+
+        Gating only the destination meant a file could be moved out of the workspace
+        with no prompt (a move is a delete for the source), and moved onto a path the
+        model had never read."""
+        for path in (src, dst):
+            if self.rules.evaluate("move_path", str(path)) == "deny":
+                return False, "Blocked by a deny rule (move_path)."
+        allowed = all(self.rules.evaluate("move_path", str(p)) == "allow" for p in (src, dst))
+        if allowed:
+            return True, None
+        outside = self.config.restrict_to_workspace and not (
+            self._within_workspace(src) and self._within_workspace(dst)
+        )
+        asks = any(self.rules.evaluate("move_path", str(p)) == "ask" for p in (src, dst))
+        if outside or asks or self.mode == "ask":
+            note = "  [bold red](outside workspace)[/bold red]" if outside else ""
+            return self._decide(
+                f"Allow file change?\n  [bold]{escape(action)}[/bold]{note}",
+                rule=_path_rule("move_path", dst),
+            )
+        return True, None
+
+    def gate_read(self, tool_name: str, path: Path) -> tuple[bool, str | None]:
+        """Gate a read/search. Reads inside the workspace are free (prompting for them
+        would make the agent unusable), but the documented deny/ask rules apply — they
+        used to be ignored entirely for read_file, grep, glob and list_dir — and
+        ``restrict_to_workspace`` now covers reads too, asking once per directory."""
+        decision = self.rules.evaluate(tool_name, str(path))
+        if decision == "deny":
+            return False, (
+                f"Blocked by a deny rule ({tool_name}): reading {path} is not permitted."
+            )
+        if decision == "allow":
+            return True, None
+        outside = self.config.restrict_to_workspace and not self._within_workspace(path)
+        if decision != "ask" and not outside:
+            return True, None
+        try:
+            key = str(path.expanduser().resolve().parent)
+        except OSError:
+            key = str(path)
+        if key in self._session_read_ok:
+            return True, None
+        note = "  [bold red](outside workspace)[/bold red]" if outside else ""
+        ok = self._prompt(f"Allow reading?\n  [bold]{escape(str(path))}[/bold]{note}")
+        if ok:
+            self._session_read_ok.add(key)  # approving one file frees its directory
+            return True, None
+        return False, "Denied by user."
+
+    def gate_tool(
+        self, tool_name: str, target: str, read_only: bool = False
+    ) -> tuple[bool, str | None]:
+        """Gate a tool that isn't a file or shell action — today, MCP tools.
+
+        MCP tools ran with no permission check and no plan-mode check at all, even
+        though they reach outside the machine (issue trackers, databases, deploys).
+        ``read_only`` marks a tool the server itself declares side-effect-free."""
+        decision = self.rules.evaluate(tool_name, target or "")
+        if decision == "deny":
+            return False, f"Blocked by a deny rule ({tool_name})."
+        if decision == "allow":
+            return True, None
+        if read_only and decision != "ask":
+            return True, None
+        if decision == "ask" or self.mode in ("ask", "allowlist"):
+            return self._decide(
+                f"Run tool?\n  [bold]{escape(tool_name)}[/bold]\n  {escape(target[:300])}",
+                rule=tool_name,
+            )
+        return True, None  # auto
+
     def _ask_shell(self, command: str) -> tuple[bool, str | None]:
-        ok = self._prompt(f"Run shell command?\n  [bold]{escape(command)}[/bold]", command)
-        return ok, (None if ok else "Denied by user.")
+        return self._decide(
+            f"Run shell command?\n  [bold]{escape(command)}[/bold]",
+            rule=_shell_rule(self._tokens(command)),
+        )
 
     # -- prompt ----------------------------------------------------------
-    def _prompt(self, message: str, command: str | None = None) -> bool:
-        # No TTY (e.g. `loca -p "…"` piped): can't ask, so deny safely instead of
-        # blocking on stdin. Use --mode allowlist/auto for non-interactive runs.
+    def _decide(self, message: str, rule: str | None = None) -> tuple[bool, str | None]:
+        """Ask the user, and act on the answer: allow once, allow always (session /
+        project / global), deny, or deny with an instruction for the model.
+
+        Returning the user's own words on a denial matters more than it looks: tools
+        pass the reason straight back to the model, so "no — use the makefile instead"
+        redirects it, where a bare "Denied by user." just invites the same attempt."""
         if not sys.stdin.isatty():
             self.console.print(
                 f"[yellow]{message}[/yellow]\n"
                 "[red]Auto-denied: no interactive terminal. Re-run with "
                 "--mode allowlist or --mode auto to permit actions non-interactively.[/red]"
             )
-            return False
+            return False, "Denied: no interactive terminal to approve this."
         from . import repl  # local import avoids a load-time cycle
+
+        options = ["Yes — allow once", "No"]
+        if rule:
+            options.insert(1, f"Yes, and always allow  {rule}")
+        options.append("No — and tell Loca what to do instead")
 
         # suspend_interrupt() restores normal terminal input so this prompt can be
         # answered (the Esc-interrupt listener otherwise owns stdin during a turn).
         with repl.suspend_interrupt(), self.io_lock:
             self.console.print(f"\n[yellow]{message}[/yellow]")
-            choices = ["y", "n"]
-            if command is not None:
-                choices.append("a")  # always-allow this binary for the session
-                # \[ stops Rich from eating the mnemonic brackets as markup tags.
-                hint = r"\[y]es / \[n]o / \[a]lways allow this command"
-            else:
-                hint = r"\[y]es / \[n]o"
-            answer = Prompt.ask(f"  {hint}", choices=choices, default="n").lower()
-            if answer == "a" and command is not None:
-                binary = self._binary_of(command)
-                if binary:
-                    self._session_allow.add(binary)
-                return True
-            return answer == "y"
+            choice = repl.select(self.console, "  Allow?", options)
+            if choice is None:
+                return False, "Denied by user."
+            answer = options[choice]
+            if answer.startswith("Yes, and always"):
+                self._remember(rule)
+                return True, None
+            if answer.startswith("Yes"):
+                return True, None
+            if answer.startswith("No —"):
+                feedback = Prompt.ask("  What should it do instead?").strip()
+                if feedback:
+                    return False, f"Denied by the user, who said: {feedback}"
+            return False, "Denied by user."
+
+    def _remember(self, rule: str) -> None:
+        """Persist an "always allow" at the scope the user picks."""
+        from . import repl
+        from .settings import append_rule
+
+        scopes = [
+            "This session only",
+            "This project (.loca/settings.toml)",
+            "Everywhere (~/.loca/settings.toml)",
+        ]
+        choice = repl.select(self.console, "  Remember for…", scopes)
+        self.rules.add("allow", rule)  # effective immediately either way
+        if choice in (1, 2):
+            scope = "project" if choice == 1 else "global"
+            try:
+                path = append_rule("allow", rule, scope=scope, workspace=self.workspace)
+                self.console.print(f"[dim](saved to {path})[/dim]")
+            except Exception as exc:
+                self.console.print(f"[yellow](could not save the rule: {escape(str(exc))})[/yellow]")
+
+    def _prompt(self, message: str, command: str | None = None) -> bool:
+        """Boolean form of :meth:`_decide`, for callers that only need yes/no."""
+        ok, _ = self._decide(message, rule=_shell_rule(self._tokens(command or "")) if command else None)
+        return ok
+
+
+def _shell_rule(tokens: list[str] | None) -> str | None:
+    """The rule an "always allow this command" answer should write.
+
+    Scoped to the subcommand where there is one — approving `git status` must not
+    also approve `git push`, which is exactly the mistake a bare binary rule makes.
+    """
+    if not tokens:
+        return None
+    binary = tokens[0]
+    if len(tokens) >= 2 and not tokens[1].startswith("-"):
+        return f"run_shell({binary} {tokens[1]}*)"
+    return f"run_shell({binary}*)"
+
+
+def _path_rule(tool_name: str, path: Path) -> str:
+    """Approving one file approves its directory, not the whole filesystem."""
+    try:
+        parent = path.expanduser().resolve().parent
+    except OSError:
+        parent = path.parent
+    return f"{tool_name}({parent}/*)"

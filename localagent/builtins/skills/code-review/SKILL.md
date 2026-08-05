@@ -15,8 +15,24 @@ Produce a focused, prioritized review.
    - **Security**: injection, unsanitized input, secrets in code, unsafe shell use.
    - **Edge cases**: empty inputs, large inputs, unicode, timezones, concurrency.
    - **Clarity / maintainability**: dead code, duplicated logic, unclear names.
-3. Report findings as a short list. For each: file:line, severity
-   (high/medium/low), what's wrong, and a concrete suggested fix.
+3. Report findings in the output format below, ordered by severity.
 4. If the code is clean, say so plainly rather than inventing nits.
+
+## Output format
+
+One line per finding — severity tag, exact location, problem, concrete fix:
+
+```
+[HIGH] api/auth.py:88 — token compared with ==, timing attack → use hmac.compare_digest
+[MED]  db.py:141 — cursor never closed on the error path → use a with-block
+[LOW]  utils.py:12 — dead function `old_parse`, no callers → delete it
+```
+
+Severities: HIGH = bug/security issue likely to bite, MED = real risk or edge
+case, LOW = clarity/maintainability. End with a single verdict line:
+
+```
+Verdict: <ship it | fix HIGH items first | needs rework> — one-sentence reason.
+```
 
 Be specific and cite exact locations. Do not rewrite the whole file unless asked.

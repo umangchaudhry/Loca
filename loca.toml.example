@@ -85,8 +85,11 @@ search_provider = "auto"        # auto | duckduckgo | tavily | brave | serpapi
 
 # --- Model tiers & routing (OPTIONAL) ---------------------------------------
 # Define tiers to let Loca pick between a small/fast model and a large/powerful
-# one. Load BOTH models in LM Studio (it serves them by id on the same port;
-# enable Just-In-Time model loading so the second loads on demand).
+# one. Each tier is EITHER a remote-endpoint model (`model = "<id>"`, served by
+# LM Studio / Ollama / vLLM — load both models and enable Just-In-Time loading)
+# OR a local .gguf file (`gguf = "<path>"`, served by a llama-server Loca manages
+# — see the next section). Declare each [models.<tier>] table ONCE and pick ONE
+# variant inside it: TOML rejects the same table declared twice.
 #
 # routing_mode = "auto"          # auto = classify each task and pick a tier
 # default_tier = "large"         # tier the main agent uses (and the auto fallback)
@@ -101,17 +104,25 @@ search_provider = "auto"        # auto | duckduckgo | tavily | brave | serpapi
 # # temperature = 0.3
 
 # [models.large]
-# model = "qwen3-30b-a3b"
+# # pick ONE — local-gguf variant (managed llama-server):
+# gguf = "/Users/me/models/Qwen3-30B-A3B-Q4_K_M.gguf"
+# ctx = 16384                    # optional; omit to auto-size to your memory
+# # …or remote-endpoint variant (instead of gguf/ctx above):
+# # model = "qwen3-30b-a3b"
 # description = "Slower but powerful. Use for complex reasoning, multi-step coding, debugging."
 
 # [models.vision]
-# model = "qwen3-vl-8b"
+# # pick ONE — local-gguf variant (managed llama-server):
+# gguf = "/Users/me/models/Qwen3-VL-8B-Q4_K_M.gguf"
+# mmproj = "/Users/me/models/Qwen3-VL-8B-mmproj.gguf"   # vision projector
+# # …or remote-endpoint variant (instead of gguf/mmproj above):
+# # model = "qwen3-vl-8b"
 # description = "Vision-language model, used automatically for image turns."
 
 # --- Managed local inference (OPTIONAL, no LM Studio needed) -----------------
-# Point a tier at a .gguf file and Loca launches + manages a llama.cpp
-# `llama-server` for it (preloaded at startup when it fits memory, else on
-# first use; killed on exit). Needs the llama-server binary
+# When a tier sets `gguf` (see [models.large] above), Loca launches + manages a
+# llama.cpp `llama-server` for it (preloaded at startup when it fits memory, else
+# on first use; killed on exit). Needs the llama-server binary
 # on PATH (e.g. `brew install llama.cpp`). Per-tier `base_url` still works too,
 # so you can instead run your own llama-server/Ollama and point Loca at it.
 # llama_server_bin = "llama-server"
@@ -126,16 +137,6 @@ search_provider = "auto"        # auto | duckduckgo | tavily | brave | serpapi
 # kv_cache_type = "q8_0"           # f16 | q8_0 | q5_1 | q5_0 | q4_1 | q4_0
 # flash_attn = "auto"              # auto | on | off
 # Per-tier `ctx` still overrides the auto-sized value when you want a specific window.
-#
-# [models.large]
-# gguf = "/Users/me/models/Qwen3-30B-A3B-Q4_K_M.gguf"
-# ctx = 16384
-# description = "Powerful local model, served by a managed llama-server."
-#
-# [models.vision]
-# gguf = "/Users/me/models/Qwen3-VL-8B-Q4_K_M.gguf"
-# mmproj = "/Users/me/models/Qwen3-VL-8B-mmproj.gguf"   # vision projector
-# description = "Local VL model for images."
 
 # --- MCP servers (OPTIONAL) -------------------------------------------------
 # Connect external Model Context Protocol servers (stdio). Their tools appear
