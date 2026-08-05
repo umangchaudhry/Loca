@@ -28,11 +28,22 @@ def _human_size(num: int) -> str:
     return f"{size:.1f}GB"
 
 
-def _read_first_msg(path: Path) -> str:
+def _read_first_msg(path: Path, reason: str = "never read") -> str:
+    why = {
+        "never read": f"you have not read {path} in this session",
+        "changed on disk since you read it": (
+            f"{path} changed on disk after you read it — someone else (probably the user) "
+            "edited it, so your copy is stale"
+        ),
+        "only partly read": (
+            f"you only saw part of {path}, so overwriting it would delete the part you "
+            "never saw"
+        ),
+    }.get(reason, reason)
     return (
-        f"Blocked: read {path} before editing it. Call read_file on it first so your "
-        "change is grounded in the file's actual current contents, then retry. (Disable "
-        "this guard with require_read_before_edit = false if you must.)"
+        f"Blocked: {why}. Call read_file on it first so your change is grounded in the "
+        "file's actual current contents, then retry. (Disable this guard with "
+        "require_read_before_edit = false if you must.)"
     )
 
 
@@ -63,6 +74,15 @@ def _show_diff(ctx: ToolContext, path: Path, old: str, new: str, max_lines: int 
         ctx.console.print(text)
 
 
+def _looks_binary(path: Path) -> bool:
+    """A NUL byte in the first 8 KB is the usual heuristic for "not text"."""
+    try:
+        with path.open("rb") as fh:
+            return b"\x00" in fh.read(8192)
+    except OSError:
+        return False
+
+
 def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args["path"])
     if not path.is_file():
@@ -77,10 +97,30 @@ def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     start = max(1, int(args.get("start_line", 1)))
     end = args.get("end_line")
     end = len(lines) if end is None else int(end)
+    if lines and start > len(lines):
+        # Reporting "(file is empty)" here was actively misleading, and it also marked
+        # the file as fully seen — which then authorized overwriting content the model
+        # had never been shown.
+        return (
+            f"Error: start_line {start} is past the end of {path} ({len(lines)} lines). "
+            f"Use start_line between 1 and {len(lines)}."
+        )
     selected = lines[start - 1 : end]
     numbered = "\n".join(f"{i:>6}\t{ln}" for i, ln in enumerate(selected, start=start))
-    ctx.mark_seen(path)
-    return ctx.truncate(numbered or "(file is empty)")
+    body = numbered or "(file is empty)"
+    out = ctx.truncate(body)
+    clipped = out != body
+    # "Fully seen" only if the whole file was shown: the entire line range AND nothing
+    # clipped by the output limit. Anything less must not license a blind overwrite.
+    whole = start == 1 and end >= len(lines) and not clipped
+    ctx.mark_seen(path, full=whole)
+    if lines and not whole:
+        out += (
+            f"\n\n[showed lines {start}-{min(end, len(lines))} of {len(lines)}"
+            + (" (clipped by the output limit)" if clipped else "")
+            + "; call read_file again with start_line to see the rest]"
+        )
+    return out
 
 
 def _vision_destination(ctx: ToolContext, current_tier: str) -> str | None:
@@ -120,7 +160,8 @@ def _read_image(path: Path, ctx: ToolContext, suffix: str) -> str:
     part = {"type": "image_url", "image_url": {"url": f"data:{_IMAGE_MIME[suffix]};base64,{b64}"}}
     switch = dest if dest != current_tier else None
     core.note_image(part, switch)
-    ctx.mark_seen(path)
+    # Seen as pixels, not as text: never enough to justify overwriting the file.
+    ctx.mark_seen(path, full=False)
     extra = f" Routing to vision tier '{dest}' to view it." if switch else ""
     return f"Loaded image {path} ({size}) — shown below for you to view.{extra}"
 
@@ -149,7 +190,7 @@ def _read_pdf(path: Path, ctx: ToolContext) -> str:
         except Exception as exc:
             text = f"(could not extract page {i}: {exc})"
         blocks.append(f"--- page {i} ---\n{text or '(no extractable text)'}")
-    ctx.mark_seen(path)
+    ctx.mark_seen(path, full=False)  # extracted text, not the PDF's bytes
     return ctx.truncate("\n\n".join(blocks))
 
 
@@ -167,22 +208,45 @@ def _write_file(args: dict[str, Any], ctx: ToolContext) -> str:
     content = args["content"]
     append = bool(args.get("append")) and path.is_file()
     # Overwriting an existing file you never read can clobber content you only
-    # imagined. Require a prior read first (new files are fine, and appending
-    # never destroys existing bytes — it's how large files get written in parts).
-    if path.is_file() and not append and ctx.config.require_read_before_edit and not ctx.is_seen(path):
-        return _read_first_msg(path)
+    # imagined. Require having seen the WHOLE current file first (new files are fine,
+    # and appending never destroys existing bytes — it's how large files get written
+    # in parts).
+    if path.is_file() and not append and ctx.config.require_read_before_edit:
+        if not ctx.is_seen(path, require_full=True):
+            return _read_first_msg(path, ctx.seen_reason(path, require_full=True))
     action = "Append to" if append else ("Overwrite" if path.exists() else "Create")
+
+    if append:
+        # Append as BYTES. Reading the file back as text with errors="replace" and
+        # rewriting the whole thing silently rewrote every undecodable byte as U+FFFD
+        # and normalized line endings — corrupting the file this path exists to grow.
+        if _looks_binary(path):
+            return (
+                f"Error: {path} looks like a binary file — appending text would corrupt "
+                "it. Write to a different path."
+            )
+        _show_diff(ctx, path, "", content)
+        ok, reason = ctx.permissions.gate_path(
+            "write_file", path, f"{action} {path} ({len(content)} chars)"
+        )
+        if not ok:
+            return reason or "Denied: file was not written."
+        with path.open("ab") as fh:
+            fh.write(content.encode("utf-8"))
+        # An appended-to file has NOT been fully seen (the model never read the head),
+        # so it must not become overwritable on the strength of this call.
+        ctx.mark_seen(path, full=False)
+        return f"Appended {len(content)} chars to {path}"
+
     old = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-    new = old + content if append else content
-    _show_diff(ctx, path, old, new)
+    _show_diff(ctx, path, old, content)
     ok, reason = ctx.permissions.gate_path("write_file", path, f"{action} {path} ({len(content)} chars)")
     if not ok:
         return reason or "Denied: file was not written."
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(new, encoding="utf-8")
-    ctx.mark_seen(path)  # the model now knows this file's contents
-    verb = "Appended" if append else "Wrote"
-    return f"{verb} {len(content)} chars to {path}"
+    path.write_text(content, encoding="utf-8")
+    ctx.mark_seen(path)  # the model now knows this file's contents exactly
+    return f"Wrote {len(content)} chars to {path}"
 
 
 def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
@@ -191,8 +255,10 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     path = ctx.resolve(args["path"])
     if not path.is_file():
         return f"Error: no such file: {path}"
+    # A partial read is fine here (old_string is matched against the real bytes), but
+    # a file that changed under us is not — the model's picture is stale.
     if ctx.config.require_read_before_edit and not ctx.is_seen(path):
-        return _read_first_msg(path)
+        return _read_first_msg(path, ctx.seen_reason(path))
     old = args["old_string"]
     new = args["new_string"]
     text = path.read_text(encoding="utf-8")
@@ -209,8 +275,11 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     ok, reason = ctx.permissions.gate_path("edit_file", path, f"Edit {path} ({count} replacement(s))")
     if not ok:
         return reason or "Denied: file was not edited."
+    was_full = ctx.seen_full(path)
     path.write_text(new_text, encoding="utf-8")
-    ctx.mark_seen(path)
+    # Re-stamp so the edit itself doesn't read as "changed on disk", but an edit
+    # reveals nothing new: a file only partly read stays partly read.
+    ctx.mark_seen(path, full=was_full)
     return f"Edited {path} ({count} replacement(s))"
 
 

@@ -10,7 +10,7 @@ def test_edit_requires_a_prior_read(make_agent, tmp_path):
     reg = make_agent().registry
 
     blocked = reg.execute("edit_file", {"path": "code.py", "old_string": "x = 1", "new_string": "x = 2"})
-    assert "read" in blocked.lower() and "before editing" in blocked.lower()
+    assert "have not read" in blocked.lower() and "read_file" in blocked
     assert f.read_text() == "x = 1\n"  # untouched
 
     reg.execute("read_file", {"path": "code.py"})  # now grounded

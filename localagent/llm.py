@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+import httpx
 from openai import OpenAI
 
 from .config import Config, ModelSpec
@@ -68,7 +69,26 @@ def reasoning_content_of(obj: Any) -> str | None:
     return rc
 
 
-def _normalize_message(msg: Any, finish_reason: str | None) -> SimpleNamespace:
+def _usage_of(resp: Any) -> SimpleNamespace | None:
+    """The response's token counts, when the server reports them.
+
+    These are the only ground truth about how big a prompt really was: local models
+    tokenize code far denser than the chars/4 rule of thumb, and a context budget
+    computed from the wrong ratio is a budget that overflows.
+    """
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return None
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    if prompt is None and completion is None:
+        return None
+    return SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion)
+
+
+def _normalize_message(
+    msg: Any, finish_reason: str | None, usage: SimpleNamespace | None = None
+) -> SimpleNamespace:
     """Flatten a message into a plain namespace carrying the choice's
     ``finish_reason``, so callers can detect a response cut off by max_tokens
     ("length") and continue it instead of silently truncating."""
@@ -77,6 +97,7 @@ def _normalize_message(msg: Any, finish_reason: str | None) -> SimpleNamespace:
         tool_calls=getattr(msg, "tool_calls", None) or None,
         reasoning_content=reasoning_content_of(msg),
         finish_reason=finish_reason,
+        usage=usage,
     )
 
 
@@ -91,9 +112,25 @@ class LLMClient:
         sampling: dict[str, Any] | None = None,
         max_retries: int = 2,
         retry_base_delay: float = 0.5,
+        request_timeout: float = 900.0,
+        report_usage: bool = False,
     ):
         self.base_url = base_url
-        self.client = OpenAI(base_url=base_url, api_key=api_key or "not-needed")
+        # max_retries=0: the SDK retries on its own by default (2), which MULTIPLIED
+        # with the retry loop below — up to 9 full local generations for one step,
+        # each of which can take a minute. Retries belong in one place.
+        # The read timeout has to be generous: a max-effort 16k-token generation on a
+        # 30B model legitimately runs for many minutes, and the SDK's 10-minute
+        # default would abandon (and retry) a response that was still coming.
+        self.client = OpenAI(
+            base_url=base_url,
+            api_key=api_key or "not-needed",
+            max_retries=0,
+            timeout=httpx.Timeout(
+                connect=10.0, read=max(30.0, float(request_timeout)), write=60.0, pool=10.0
+            ),
+        )
+        self.report_usage = report_usage
         self._model = model or None
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -178,9 +215,17 @@ class LLMClient:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
         if not stream:
+            # Non-streaming responses carry `usage` already; stream_options is only
+            # valid on a streaming request.
             resp = self._create(**kwargs)
             choice = resp.choices[0]
-            return _normalize_message(choice.message, getattr(choice, "finish_reason", None))
+            return _normalize_message(
+                choice.message, getattr(choice, "finish_reason", None), _usage_of(resp)
+            )
+        if self.report_usage:
+            # llama.cpp reports usage on the final streamed chunk when asked; other
+            # OpenAI-compatible servers may reject the option, so it is opt-in per tier.
+            kwargs["stream_options"] = {"include_usage": True}
         return self._chat_streaming(kwargs, on_text)
 
     def _chat_streaming(self, kwargs: dict[str, Any], on_text: Callable[[str, bool], None] | None) -> Any:
@@ -218,9 +263,12 @@ class LLMClient:
         except Exception:
             # Some servers reject streaming + tools; fall back to a normal call.
             # One-shot here — the outer loop owns transient retries.
-            resp = self.client.chat.completions.create(**kwargs)
+            fallback_kwargs = {k: v for k, v in kwargs.items() if k != "stream_options"}
+            resp = self.client.chat.completions.create(**fallback_kwargs)
             choice = resp.choices[0]
-            msg = _normalize_message(choice.message, getattr(choice, "finish_reason", None))
+            msg = _normalize_message(
+                choice.message, getattr(choice, "finish_reason", None), _usage_of(resp)
+            )
             if msg.reasoning_content:
                 emit(msg.reasoning_content, True)
             if msg.content:
@@ -228,7 +276,11 @@ class LLMClient:
             return msg
 
         finish_reason: str | None = None
+        usage: SimpleNamespace | None = None
         for chunk in stream:
+            chunk_usage = _usage_of(chunk)
+            if chunk_usage is not None:
+                usage = chunk_usage  # final chunk when stream_options asked for it
             if not chunk.choices:
                 continue
             fr = getattr(chunk.choices[0], "finish_reason", None)
@@ -267,6 +319,7 @@ class LLMClient:
             tool_calls=tool_calls or None,
             reasoning_content="".join(reasoning_parts) or None,
             finish_reason=finish_reason,
+            usage=usage,
         )
 
 
@@ -325,6 +378,8 @@ class ModelRegistry:
                 sampling=sampling,
                 max_retries=c.max_retries,
                 retry_base_delay=c.retry_base_delay,
+                request_timeout=c.request_timeout,
+                report_usage=bool(s.gguf),  # managed llama-servers support it
             )
         return self._clients[tier]
 

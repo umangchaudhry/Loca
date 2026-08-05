@@ -424,7 +424,10 @@ def _interactive(agent: Agent) -> None:
         try:
             content, attached = build_turn_content(line, agent.workspace)
             if attached:
-                console.print(f"[dim](attached: {safe(', '.join(attached))})[/dim]")
+                names = ", ".join(
+                    f"{a.token} (truncated)" if a.partial else a.token for a in attached
+                )
+                console.print(f"[dim](attached: {safe(names)})[/dim]")
                 agent.note_seen_paths(attached)  # attached files count as read
             # Run the turn with the input area kept live: typing queues the next
             # message, Shift+Tab changes mode, Esc interrupts, Ctrl-C quits.

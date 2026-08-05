@@ -42,6 +42,8 @@ from .tools import ToolContext, build_registry
 # (e.g. llama.cpp's 500 when a huge tool call gets truncated mid-JSON).
 MAX_CONTINUATIONS = 3
 MAX_API_RECOVERIES = 2
+# How many times a turn may nudge a model that answered with nothing at all.
+MAX_EMPTY_NUDGES = 1
 
 # Starting guess for characters-per-token, refined per tier from server usage
 # stats (Agent.chars_per_token). Prose runs ~4; code and diffs run denser.
@@ -291,6 +293,7 @@ class AgentRunner:
         parts: list[str] = []  # answer segments split by max_tokens truncation
         continuations = 0
         api_recoveries = 0
+        empty_nudges = 0
         # The tool schemas are part of every request's prompt and are big (they
         # dominate the fixed overhead), so context budgets must include them.
         schemas = self.core.registry.schemas(self.allowed_tools)
@@ -350,7 +353,9 @@ class AgentRunner:
             # continuing is recoverable; exhausting the context is not.
             ctx = self.core.models.spec(self.tier).ctx
             if ctx:
-                room = ctx - _window_chars(window) // 4 - 2048
+                cpt = self.core.chars_per_token(self.tier)
+                prompt_tokens = int((_window_chars(window) + schema_chars) / cpt)
+                room = ctx - prompt_tokens - 1024
                 max_tokens = max(1024, min(max_tokens, room))
             try:
                 try:
@@ -397,7 +402,13 @@ class AgentRunner:
                     }
                 )
                 continue
-            self.core.record_usage(window, message.content)
+            self.core.record_usage(
+                window,
+                message.content,
+                usage=getattr(message, "usage", None),
+                tier=self.tier,
+                schema_chars=schema_chars,
+            )
             # Non-streaming: show the model's thinking (reasoning_content) dimmed.
             if not streaming and not self._is_sub and show_reasoning:
                 rc = reasoning_content_of(message)
@@ -492,6 +503,32 @@ class AgentRunner:
                     f"[yellow]{self._prefix}⎿ Response still hit the token limit after "
                     f"{MAX_CONTINUATIONS} continuations and may be incomplete — raise "
                     "max_tokens in loca.toml for longer answers.[/yellow]"
+                )
+
+            # A response with no text AND no tool call is a dead end: the turn used to
+            # just end, leaving the user staring at nothing after a long wait. Nudge
+            # once, then say plainly that the model produced nothing.
+            if not tool_calls and not clean_content:
+                if empty_nudges < MAX_EMPTY_NUDGES:
+                    empty_nudges += 1
+                    self._emit(
+                        f"[dim]{self._prefix}(model returned an empty response — "
+                        "nudging it once)[/dim]"
+                    )
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[Loca] Your last response was empty — no text and no tool "
+                                "call. Answer the request in plain text now, or call a tool."
+                            ),
+                        }
+                    )
+                    continue
+                thinking = reasoning_content_of(message) or think_text or ""
+                clean_content = (
+                    "(The model produced no answer"
+                    + (f". Its last thinking was:\n{thinking[-500:]}" if thinking else ".)")
                 )
 
             if clean_content:
@@ -701,10 +738,27 @@ class Agent:
         an under-counted window is one that overflows the model's real context."""
         return self._cpt.get(tier or self.main.tier, DEFAULT_CHARS_PER_TOKEN)
 
-    def record_usage(self, window: list[dict[str, Any]], completion: str | None) -> None:
+    def record_usage(
+        self,
+        window: list[dict[str, Any]],
+        completion: str | None,
+        usage: Any = None,
+        tier: str | None = None,
+        schema_chars: int = 0,
+    ) -> None:
+        prompt_chars = _window_chars(window)
         self.usage["requests"] += 1
-        self.usage["prompt_chars"] += _window_chars(window)
+        self.usage["prompt_chars"] += prompt_chars
         self.usage["completion_chars"] += len(completion or "")
+        # Calibrate chars-per-token from what the server actually counted, smoothed so
+        # one odd request can't swing the budget. Includes the tool schemas, which are
+        # part of the prompt the server tokenized.
+        tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        if tokens and tier:
+            observed = (prompt_chars + schema_chars) / tokens
+            observed = min(6.0, max(2.0, observed))
+            previous = self._cpt.get(tier, DEFAULT_CHARS_PER_TOKEN)
+            self._cpt[tier] = 0.7 * previous + 0.3 * observed
 
     def context_report(self) -> str:
         ctx = self.context_chars()
@@ -838,7 +892,11 @@ class Agent:
         self.commands.reload()
         self.agentdefs.reload()
         self.todos = []
+        # Forget which files were read: after /clear the model has no memory of their
+        # contents, so the read-before-edit guard must not still vouch for them.
+        self.registry.ctx.seen_files.clear()
         self.main.tier = self.models.default_tier()
+        self.main.turn_user_msg = None
         self.main.reset_system(self._system())
 
     # -- context compaction ---------------------------------------------
@@ -1024,15 +1082,21 @@ class Agent:
         if vision_tier:
             runner.pending_vision_tier = vision_tier
 
-    def note_seen_paths(self, tokens: list[str]) -> None:
-        """Mark files as 'read' for the read-before-edit guard — used for files the
-        user attached via @mention (the model has their contents without a read_file)."""
+    def note_seen_paths(self, attachments: list[Any]) -> None:
+        """Mark @mentioned files as 'read' for the read-before-edit guard.
+
+        Accepts plain path strings or :class:`mentions.Attachment` tuples; an
+        attachment that was truncated counts as partly read, so the model can edit
+        precise strings in it but cannot overwrite the whole file from a partial view.
+        """
         ctx = self.registry.ctx
-        for token in tokens:
+        for item in attachments:
+            token = getattr(item, "token", item)
+            partial = bool(getattr(item, "partial", False))
             p = Path(token).expanduser()
             if not p.is_absolute():
                 p = self.workspace / token
-            ctx.mark_seen(p)
+            ctx.mark_seen(p, full=not partial)
 
     def run_subagent(
         self, task: str, tier: str | None = None, context: str | None = None, agent: str | None = None

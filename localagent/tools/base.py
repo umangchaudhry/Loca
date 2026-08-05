@@ -27,10 +27,13 @@ class ToolContext:
     # Back-reference to the owning session (an agent.Agent). Set after the
     # registry is built; used by the sub-agent and model-config tools.
     core: Any = None
-    # Files the model has actually read (or had attached) this session. Used to
-    # ground edits: a write/edit to a file not in here is refused so the model
-    # can't blindly change a file it never looked at. Shared across the session.
-    seen_files: set[str] = field(default_factory=set)
+    # Files the model has actually read (or had attached) this session, mapped to
+    # what was on disk at the time: (mtime_ns, size, whether the WHOLE file was
+    # shown). Used to ground edits — a write/edit to a file not in here is refused
+    # so the model can't change a file it never looked at, and a file that changed
+    # since (the user edited it in their editor) has to be re-read rather than
+    # overwritten from a stale picture. Shared across the session.
+    seen_files: dict[str, tuple[int, int, bool]] = field(default_factory=dict)
 
     def resolve(self, path: str) -> Path:
         """Resolve a (possibly relative) path against the workspace."""
@@ -45,11 +48,50 @@ class ToolContext:
         except OSError:
             return str(path)
 
-    def mark_seen(self, path: Path) -> None:
-        self.seen_files.add(self.seen_key(path))
+    @staticmethod
+    def _stamp(path: Path) -> tuple[int, int]:
+        try:
+            st = path.stat()
+            return st.st_mtime_ns, st.st_size
+        except OSError:
+            return 0, 0
 
-    def is_seen(self, path: Path) -> bool:
-        return self.seen_key(path) in self.seen_files
+    def mark_seen(self, path: Path, full: bool = True) -> None:
+        """Record that the model saw this file. ``full=False`` means it saw only part
+        of it (a line range, or content clipped by an output limit)."""
+        mtime, size = self._stamp(path)
+        self.seen_files[self.seen_key(path)] = (mtime, size, full)
+
+    def seen_full(self, path: Path) -> bool:
+        """Whether the whole file (not just part of it) was shown to the model."""
+        entry = self.seen_files.get(self.seen_key(path))
+        return bool(entry and entry[2])
+
+    def forget_seen(self, path: Path) -> None:
+        self.seen_files.pop(self.seen_key(path), None)
+
+    def is_seen(self, path: Path, require_full: bool = False) -> bool:
+        entry = self.seen_files.get(self.seen_key(path))
+        if entry is None:
+            return False
+        mtime, size, full = entry
+        if require_full and not full:
+            return False
+        if (mtime, size) != self._stamp(path):
+            return False  # changed on disk since it was read
+        return True
+
+    def seen_reason(self, path: Path, require_full: bool = False) -> str:
+        """Why ``is_seen`` said no — so the tool can tell the model what to fix."""
+        entry = self.seen_files.get(self.seen_key(path))
+        if entry is None:
+            return "never read"
+        mtime, size, full = entry
+        if (mtime, size) != self._stamp(path):
+            return "changed on disk since you read it"
+        if require_full and not full:
+            return "only partly read"
+        return "seen"
 
     def truncate(self, text: str) -> str:
         limit = self.config.max_output_chars

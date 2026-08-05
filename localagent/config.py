@@ -126,6 +126,10 @@ class Config:
     # dropped connections) with exponential backoff before failing the turn.
     max_retries: int = 2  # 0 disables retries
     retry_base_delay: float = 0.5  # base seconds; doubles each retry, capped + jittered
+    # How long to wait for one response. Generous by design: a max-effort 16k-token
+    # generation on a 30B local model legitimately takes many minutes, and abandoning
+    # it mid-flight wastes all of that work.
+    request_timeout: float = 900.0
     context_messages: int = 40  # hard cap on recent messages kept in context
     # When the conversation exceeds this many characters (~4 chars/token), older
     # turns are summarized into a compact note instead of being silently dropped.
