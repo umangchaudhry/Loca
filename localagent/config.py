@@ -7,7 +7,8 @@ Configuration is resolved with the following precedence (highest first):
 3. A user-global config at ``~/.config/loca/config.toml``
 4. Built-in defaults
 
-Run ``loca --init`` to write a starter ``loca.toml`` you can edit.
+``loca --init`` (setup.py) writes the user-global config for this machine;
+``loca.toml.example`` at the repo root documents the full schema.
 """
 
 from __future__ import annotations
@@ -356,102 +357,3 @@ def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[s
         "small": _spec_from_local(found[0], kv_cache_type),
         "large": _spec_from_local(found[-1], kv_cache_type),
     }
-
-
-STARTER_CONFIG = """\
-# Loca configuration. See `loca --help` and the README.
-# Precedence: env vars > ./loca.toml > ~/.config/loca/config.toml > defaults.
-
-# --- LLM / endpoint (LM Studio defaults; shared by all tiers) ---
-base_url = "http://localhost:1234/v1"
-api_key = "lm-studio"          # LM Studio ignores this; the SDK just needs a value
-model = ""                      # used when no tiers are defined; "" = auto-detect
-temperature = 0.2
-max_tokens = 8192                # per-response cap incl. thinking; effort scales it (½× low … 2× max)
-max_retries = 2                 # retry transient model/network errors (0 disables)
-retry_base_delay = 0.5          # base backoff seconds; doubles each retry, capped + jittered
-context_messages = 40
-max_context_chars = 48000       # over this, older turns are summarized (not dropped)
-compact_keep_recent = 6         # recent messages kept verbatim when compacting
-
-# --- Agent behaviour ---
-permission_mode = "ask"         # ask | allowlist | auto
-restrict_to_workspace = true    # prompt before touching files outside the workspace
-show_reasoning = true           # show <think> reasoning (dimmed) from local models
-render_markdown = true          # render answers as Markdown (code highlighting, lists, headings)
-require_read_before_edit = true # refuse editing/overwriting a file you haven't read this session
-# Fine-grained rules that override the mode. Form: "Tool(glob)" or "Tool".
-# Aliases: Bash/Shell=run_shell, Write=write_file, Edit=edit_file, Read=read_file.
-# allow_rules = ["run_shell(git status*)", "run_shell(ls*)"]
-# deny_rules  = ["run_shell(git push*)", "write_file(*.env)", "delete_path(*)"]
-# ask_rules   = ["run_shell(git commit*)"]
-effort = "medium"               # low | medium | high | max (tier choice + thoroughness)
-plan_mode = false               # start read-only; investigate then present a plan
-stream = true                   # stream model output token-by-token
-max_steps = 25                  # max tool calls per turn (main agent)
-subagent_max_steps = 15         # max tool calls per sub-agent
-max_subagent_depth = 2          # how deep sub-agents may nest
-max_parallel_agents = 4         # max sub-agents run concurrently (spawn_agents)
-shell_timeout = 120
-max_output_chars = 16000
-
-# --- Workspace / capabilities ---
-workspace = "."
-# Skills are <name>/SKILL.md folders. Loca discovers them from the bundled built-ins,
-# ~/.loca/skills (global), the project's .claude/skills (Claude-compatible), and
-# skills_dir below (.loca/skills) — later layers win. Invoke a skill as /<skill-name>
-# or just describe the task and Loca loads the matching skill on its own.
-skills_dir = ".loca/skills"
-memory_file = "AGENTS.md"
-enable_web = true
-
-# --- Web search backend ------------------------------------------------------
-# "auto" uses the first keyed provider whose key is set (Tavily > Brave > SerpAPI),
-# else keyless DuckDuckGo. Keys can live here or in env (TAVILY_API_KEY, etc.).
-# search_provider = "auto"        # auto | duckduckgo | tavily | brave | serpapi
-# tavily_api_key = ""
-# brave_api_key = ""
-# serpapi_api_key = ""
-
-# --- Managed local inference (context window) --------------------------------
-# Quantizing the KV cache (q8_0) ~halves its memory vs f16, so a big model reaches
-# ~128k context on a memory-bound Mac. flash_attn = "auto" enables it when needed.
-# kv_cache_type = "q8_0"          # f16 | q8_0 | q5_1 | q5_0 | q4_1 | q4_0
-# flash_attn = "auto"             # auto | on | off
-
-# --- Lifecycle hooks (OPTIONAL) ---------------------------------------------
-# Run a shell command at lifecycle events. A PostToolUse hook on edits is a cheap
-# way to surface problems the moment they appear: its output is fed back to the
-# model, so a failing check forces the model to react instead of moving on. Keep
-# it FAST (format / lint / typecheck) — full test or app verification is better
-# done once at the end of a change (load the `verify` skill), not after every edit.
-#
-# [[hooks]]
-# event = "PostToolUse"
-# matcher = "edit_file"          # fires after edit_file (add a second hook for write_file)
-# command = "ruff check . 2>&1 | tail -20"
-
-# --- Model tiers & routing (OPTIONAL) ---------------------------------------
-# Define tiers to let Loca pick between a small/fast model and a large/powerful
-# one. Load both models in LM Studio (it serves them by id on the same port).
-# After defining tiers, set default_tier and (optionally) routing_mode = "auto".
-#
-# routing_mode = "auto"          # auto = classify each task and pick a tier
-# default_tier = "large"         # tier the main agent uses (and the auto fallback)
-# router_tier  = "small"         # cheap tier used to classify tasks in auto mode
-#
-# [models.small]
-# model = "qwen2.5-7b-instruct"
-# description = "Fast and cheap. Good for simple edits, quick questions, summaries."
-#
-# [models.large]
-# model = "qwen2.5-32b-instruct"
-# description = "Slower but powerful. Use for complex reasoning, multi-step coding, debugging."
-"""
-
-
-def write_starter_config(path: Path | None = None) -> Path:
-    """Write a starter loca.toml into the current directory."""
-    target = path or (Path.cwd() / PROJECT_CONFIG_NAME)
-    target.write_text(STARTER_CONFIG, encoding="utf-8")
-    return target

@@ -42,6 +42,22 @@ def _coerce(value: str) -> Any:
         return v  # bare string (e.g. a path or command)
 
 
+def _as_args(value: Any) -> dict[str, Any]:
+    """Normalize a recovered ``arguments`` payload to a dict.
+
+    A drifting model can emit a JSON array, a number, or a quoted string where an
+    object belongs. Tools are called with keyword arguments, so anything that
+    isn't an object becomes ``{}`` — the tool then reports its own missing-argument
+    error, which the model can act on, instead of crashing the turn.
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (json.JSONDecodeError, ValueError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _make(name: str, arguments: dict[str, Any], index: int) -> SimpleNamespace:
     return SimpleNamespace(
         id=f"recovered_{index}",
@@ -63,6 +79,15 @@ def recover_tool_calls(content: str) -> list[SimpleNamespace]:
     # 1) Qwen/Hermes XML: <function=NAME>…<parameter=KEY>VAL</parameter>…</function>
     for name, body in _FUNCTION_RE.findall(content):
         args = {key.strip(): _coerce(val) for key, val in _PARAM_RE.findall(body)}
+        if not args:
+            # A hybrid the drifting models actually emit: XML function tag wrapping
+            # a JSON argument object instead of <parameter> tags. Without this the
+            # tool ran with no arguments at all.
+            blob = body.strip()
+            if blob.startswith("{"):
+                parsed = _as_args(blob)
+                if parsed:
+                    args = parsed
         calls.append(_make(name.strip(), args, len(calls)))
     if calls:
         return calls
@@ -73,15 +98,13 @@ def recover_tool_calls(content: str) -> list[SimpleNamespace]:
             obj = json.loads(blob)
         except json.JSONDecodeError:
             continue
-        name = obj.get("name") or obj.get("function", {}).get("name")
-        args = obj.get("arguments", obj.get("parameters", {}))
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except json.JSONDecodeError:
-                args = {}
+        if not isinstance(obj, dict):
+            continue
+        fn = obj.get("function")
+        name = obj.get("name") or (fn.get("name") if isinstance(fn, dict) else None)
+        args = _as_args(obj.get("arguments", obj.get("parameters", {})))
         if name:
-            calls.append(_make(name, args or {}, len(calls)))
+            calls.append(_make(str(name), args, len(calls)))
     if calls:
         return calls
 
@@ -94,13 +117,7 @@ def recover_tool_calls(content: str) -> list[SimpleNamespace]:
             payload = None
         for obj in payload if isinstance(payload, list) else ([payload] if payload else []):
             if isinstance(obj, dict) and obj.get("name"):
-                args = obj.get("arguments", {})
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except json.JSONDecodeError:
-                        args = {}
-                calls.append(_make(obj["name"], args or {}, len(calls)))
+                calls.append(_make(str(obj["name"]), _as_args(obj.get("arguments", {})), len(calls)))
     return calls
 
 

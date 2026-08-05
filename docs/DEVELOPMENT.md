@@ -57,11 +57,12 @@ non-thinking Qwen3-Coder default, nothing actually reasoned. Two changes fixed i
   show it dimmed, kept out of stored context.
 - All shipped models are now **thinking** models: we swapped non-thinking Qwen3-Coder for a
   thinking model — now **Qwen3.6-35B-A3B** (hybrid agentic coder); gpt-oss already reasons.
-- **Effort drives the reasoning level** (`localmodels.reasoning_request`): gpt-oss honors
-  native `reasoning_effort` low/med/high; thinking/hybrid models get a llama.cpp
-  `thinking_budget_tokens` (low 512 → high 8192, uncapped at max). Effort scales *real*
-  thinking, not a label. (Verified end-to-end: the thinking model streams a full reasoning
-  trace and still tool-calls correctly.)
+- **Effort maps to a reasoning level** (`localmodels.reasoning_request`): gpt-oss gets a
+  `reasoning_effort` low/med/high field; thinking/hybrid models get a llama.cpp
+  `thinking_budget_tokens` (low 512 → high 8192, uncapped at max). Both are sent as raw
+  request-body fields via `extra_body`. What's verified: the thinking model streams a full
+  reasoning trace and still tool-calls correctly. Whether the server honors these fields —
+  i.e. whether effort actually changes reasoning length — has not been confirmed end-to-end.
 
 ### Compensate for weak models in the harness, not just the prompt
 
@@ -147,9 +148,11 @@ Residual caveats on work already shipped:
 - **Keyed web search** (Tavily/Brave/SerpAPI) needs an API key in config or env; with none
   set, `search_provider = "auto"` falls back to keyless (rate-limited) DuckDuckGo.
 
-**Tests**: the `tests/` suite (112 tests) covers permissions, the recovery parser,
-discovery/config, reasoning, memory, sessions, retries, multimodal read, grounding, markdown
-rendering, built-in skills/agents, and the agent loop with a mock client. Run with `pytest`.
+**Tests**: run the `tests/` suite with `pytest -q`. It covers permissions, the recovery
+parser, discovery/config, reasoning, memory, sessions, retries, truncation recovery,
+multimodal read, grounding, markdown rendering and markup safety (untrusted text is never
+parsed as Rich markup), managed servers + startup preloading, hardware sizing, setup/init,
+the REPL and live turn display, built-in skills/agents, and the agent loop with a mock client.
 Add tests alongside new behavior, especially anything touching permissions or tool-call parsing.
 
 ---
