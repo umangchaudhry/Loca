@@ -30,7 +30,7 @@ from .mdstream import MarkdownStream
 from .mcp import MCPManager
 from .permissions import PermissionManager
 from .prompts import build_named_subagent_prompt, build_subagent_prompt, build_system_prompt
-from .reasoning import ReasoningFilter, strip_reasoning
+from .reasoning import ReasoningFilter, strip_reasoning, strip_reasoning_tags
 from .routing import Router
 from .localmodels import reasoning_request
 from .toolcalls import merge_tool_calls, recover_tool_calls, strip_tool_call_text
@@ -418,13 +418,15 @@ class AgentRunner:
         max_steps = max(1, int(round(base * self.core.step_scale())))
         # Stream only the main agent's output; sub-agent output is dimmed/summarized.
         streaming = self.core.config.stream and not self._is_sub
-        render_markdown = self.core.config.render_markdown and not self._is_sub
+        render_markdown = (
+            self.core.config.render_markdown and not self._is_sub and self.emit_answer
+        )
         # Streaming + Markdown used to be mutually exclusive: the answer was buffered
         # and printed at the end, so with the shipped defaults nothing but dimmed
         # reasoning appeared during a 30-second local generation. Now Markdown blocks
         # are rendered as they complete (mdstream), so both work at once.
         md = MarkdownStream(console) if (streaming and render_markdown) else None
-        stream_content_live = streaming and not render_markdown
+        stream_content_live = streaming and not render_markdown and self.emit_answer
         final_text = ""
 
         show_reasoning = self.core.config.show_reasoning
@@ -504,8 +506,14 @@ class AgentRunner:
                             _repl.turn_phase("writing")
                     if is_reasoning:  # the model's thinking, surfaced separately
                         if self.core.config.show_reasoning:
-                            console.print(delta, end="", style="dim", markup=False, highlight=False)
-                            open_line["v"] = not delta.endswith("\n")
+                            # Some templates leave the <think> markers in the reasoning
+                            # channel; printing them raw showed a bare "<think>" line.
+                            shown = strip_reasoning_tags(delta)
+                            if shown:
+                                console.print(
+                                    shown, end="", style="dim", markup=False, highlight=False
+                                )
+                                open_line["v"] = not shown.endswith("\n")
                         return
                     for text, is_reason in _rf.feed(delta):  # also split any inline <think>
                         if is_reason:
@@ -599,7 +607,7 @@ class AgentRunner:
             )
             # Non-streaming: show the model's thinking (reasoning_content) dimmed.
             if not streaming and not self._is_sub and show_reasoning:
-                rc = reasoning_content_of(message)
+                rc = strip_reasoning_tags(reasoning_content_of(message) or "")
                 if rc:
                     console.print(rc, style="dim", markup=False, highlight=False)
             if streaming and rf is not None:

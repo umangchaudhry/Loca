@@ -8,6 +8,7 @@ Anything per-session (environment, models, memory) is appended after it.
 from __future__ import annotations
 
 import platform
+import time
 from pathlib import Path
 
 from .config import Config, EFFORT_PROFILES
@@ -48,10 +49,11 @@ You are driven by a locally-hosted model, so be efficient and decisive.
 
 Working method:
 - You have TOOLS. Use them to gather facts instead of guessing.
-- Plan before diving into anything non-trivial. If a task has multiple steps or \
-touches several files, first call update_todos with a short checklist and keep it \
-updated (in_progress → completed) as you work. Skip it for simple, single-step \
-tasks.
+- Plan before diving into anything non-trivial. If a task will take more than two \
+tool calls or touches more than one file, make update_todos your FIRST call, with a \
+short checklist, and keep it updated (in_progress → completed) as you work — it is \
+how the user follows a long local turn, and how you keep your place in one. Skip it \
+only for genuinely single-step tasks.
 - Verify before claiming done. After a change, run the thing it affects — the \
 tests, the build, or the app itself — and read the ACTUAL output. An edit \
 applying cleanly is not evidence it works. If a check fails, fix it and re-run. \
@@ -195,6 +197,12 @@ def build_system_prompt(
     parts.append(
         "\nEnvironment:\n"
         f"- Platform: {platform.system()} {platform.machine()}\n"
+        # Without this the model dates everything from its training data: asked to
+        # record a release published two days earlier, it wrote the right day and
+        # month with the wrong YEAR, reasoning "this being fetched now (2025)".
+        # Sites omit the year for current-year dates, so anything time-sensitive
+        # drifts silently.
+        f"- Today's date: {time.strftime('%Y-%m-%d')}\n"
         f"- Workspace (current working directory): {workspace}\n"
         f"- Permission mode: {config.permission_mode}\n"
         f"- Routing mode: {config.routing_mode}\n"
@@ -261,6 +269,7 @@ def build_subagent_prompt(
         "(facts, file paths, results) — this is the only thing the main agent "
         "receives back, so make it self-contained.\n\n"
         f"Environment:\n- Platform: {platform.system()} {platform.machine()}\n"
+        f"- Today's date: {time.strftime('%Y-%m-%d')}\n"
         f"- Workspace: {workspace}\n\n"
         "Available skills (load with load_skill):\n" + skills.catalog()
         + _subagent_memory_block(memory)

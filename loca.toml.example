@@ -21,7 +21,7 @@ compact_keep_recent = 6         # recent messages kept verbatim when compacting
 # --- Agent behaviour ---
 permission_mode = "ask"         # ask | allowlist | auto
 restrict_to_workspace = true    # prompt before touching files outside the workspace
-show_reasoning = true           # show <think> reasoning (dimmed) from local models
+show_reasoning = false          # stream the model's thinking, dimmed (Ctrl-O toggles it live)
 # Fine-grained rules that override the mode (precedence: deny > ask > allow).
 # Form: "Tool(glob)" or "Tool". Aliases: Bash/Shell=run_shell, Write=write_file,
 # Edit=edit_file, Read=read_file, or "*" for any tool.

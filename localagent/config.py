@@ -184,7 +184,11 @@ class Config:
     deny_rules: list[str] = field(default_factory=list)
     ask_rules: list[str] = field(default_factory=list)
     restrict_to_workspace: bool = True  # prompt for file access outside the workspace
-    show_reasoning: bool = True  # show <think> reasoning (dimmed) from local models
+    # Show the model's thinking, dimmed, as it streams. Off by default: the toolbar
+    # already reports "✻ thinking · 12s", and with it on every step of a turn was
+    # narrated twice — once in the reasoning channel and again in the answer channel
+    # ("Now let me run the tests." / "Let me run the tests:"). Ctrl-O toggles it live.
+    show_reasoning: bool = False
     bell: bool = True  # ring the terminal bell when a slow turn finishes
     render_markdown: bool = True  # render the model's answers as Markdown (code blocks, lists)
     require_read_before_edit: bool = True  # refuse editing/overwriting a file not read this session

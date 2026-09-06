@@ -144,10 +144,20 @@ def _banner_model_line(agent: Agent, preloaded: tuple[str, ...] | list[str] = ()
         return "Model: [cyan](none yet)[/cyan]", True
 
     tiers = [default_tier] + [t for t in agent.models.tiers() if t != default_tier]
+    # A server adopted from a previous session is already loaded; saying "loading
+    # now" about it is the first line a returning user reads, and it was wrong.
+    try:
+        ready = set(agent.llama.resident_tiers())
+    except Exception:
+        ready = set()
     if len(tiers) == 1:
         note = ""
         if default_spec.gguf:
-            status = "loading now" if default_tier in preloaded else "loads on first message"
+            status = (
+                "ready" if default_tier in ready
+                else "loading now" if default_tier in preloaded
+                else "loads on first message"
+            )
             note = f" [dim](llama.cpp · {status})[/dim]"
         return f"Model: [cyan]{default_name}[/cyan]{note}", False
 
@@ -163,9 +173,12 @@ def _banner_model_line(agent: Agent, preloaded: tuple[str, ...] | list[str] = ()
     note = ""
     gguf_tiers = [t for t in tiers if agent.models.spec(t).gguf]
     if gguf_tiers:
-        pre = [t for t in gguf_tiers if t in preloaded]
-        lazy = [t for t in gguf_tiers if t not in preloaded]
+        loaded = [t for t in gguf_tiers if t in ready]
+        pre = [t for t in gguf_tiers if t in preloaded and t not in ready]
+        lazy = [t for t in gguf_tiers if t not in preloaded and t not in ready]
         bits = []
+        if loaded:
+            bits.append(f"{', '.join(loaded)} ready")
         if pre:
             bits.append(f"{', '.join(pre)} loading now")
         if lazy:
@@ -541,8 +554,16 @@ def _interactive(agent: Agent) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global console
+
     args = _build_parser().parse_args(argv)
     _install_signal_handlers()
+    if args.prompt:
+        # One-shot mode is used from scripts: stdout must carry the ANSWER and
+        # nothing else, so the whole trace (reasoning, tool lines, warnings) goes to
+        # stderr. `loca -p "..." > answer.txt` used to capture the tool trace,
+        # interleaved with the answer, wrapped at 80 columns.
+        console = Console(stderr=True)
 
     if args.init:
         from . import setup
@@ -647,10 +668,22 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.prompt:
-            agent.run_turn(args.prompt)
+            agent.main.emit_answer = False  # main() owns stdout; see above
+            result = agent.run_turn(args.prompt)
             # Snapshot the one-shot turn too, so `loca --continue` can pick up an
             # investigation that started as `loca -p "..."`.
             sessions.autosave(agent)
+            if result:
+                sys.stdout.write(result.rstrip("\n") + "\n")
+                sys.stdout.flush()
+            # A turn that ran out of steps, was cancelled, or produced nothing is
+            # not a success: it exited 0 before, so a script had no way to tell.
+            if agent.main.incomplete:
+                console.print(
+                    "[yellow]The turn did not finish (step limit, cancellation, or an "
+                    "empty answer). Exiting 2.[/yellow]"
+                )
+                return 2
             return 0
 
         console.print(

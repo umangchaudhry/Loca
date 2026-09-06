@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -270,7 +271,28 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     text = path.read_text(encoding="utf-8")
     count = text.count(old)
     if count == 0:
-        return "Error: old_string not found in file. Read the file first to copy exact text."
+        # Weak models read "not found" as a refusal: in one recorded session the model
+        # concluded "the edit was denied by the permission layer", announced that to
+        # the user, and rewrote the file with `sed -i` through run_shell instead. Say
+        # plainly that nothing was blocked, and say what actually differs.
+        hint = ""
+        stripped = old.strip()
+        if stripped and stripped in text:
+            hint = (
+                " The text IS present, but your old_string's leading or trailing "
+                "whitespace differs — copy the line exactly, including its indentation."
+            )
+        elif stripped and re.sub(r"\s+", " ", stripped) in re.sub(r"\s+", " ", text):
+            hint = (
+                " A whitespace-normalized version of it is present — your line breaks "
+                "or indentation do not match the file."
+            )
+        return (
+            f"Error: old_string was NOT FOUND in {path}. Nothing was blocked and this "
+            f"is not a permission problem — the text does not match the file's current "
+            f"contents.{hint} Call read_file on it, copy the exact text (without "
+            "read_file's line-number prefix), and retry."
+        )
     if count > 1 and not args.get("replace_all", False):
         return (
             f"Error: old_string is not unique ({count} matches). Provide more "
