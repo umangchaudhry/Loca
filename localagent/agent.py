@@ -60,6 +60,15 @@ PRUNE_KEEP_RECENT_TOOLS = 4
 PRUNE_MIN_CHARS = 500
 PRUNED_PREFIX = "[pruned to save context"
 
+# When the window (or a pruning pass) has to reclaim space, reclaim down to this
+# fraction of the budget rather than to the budget itself. Every request in a turn
+# shares a prompt PREFIX, and llama.cpp only reuses its cache while that prefix is
+# byte-identical: trimming the minimum means trimming again next step, which moves
+# the prefix again and re-processes the whole prompt every single step (30-50s on a
+# 30B model at 15k+ tokens). Reclaiming with headroom means many steps in a row send
+# the same prefix and pay only for their new tokens.
+WINDOW_REFILL = 0.6
+
 # Compaction asks a small local model to compress the session. A fixed template
 # beats "be concise but complete": weak models fill in headings reliably, and the
 # agent then reads back state it can act on instead of a shapeless paragraph.
@@ -101,6 +110,17 @@ class AgentRunner:
         # survives trimming and mid-turn pruning, and pinned into every window: the
         # model must never lose the statement of what it is doing.
         self.turn_user_msg: dict[str, Any] | None = None
+        # First message after the system prompt that the request window includes,
+        # held by identity. Chosen when a turn starts and then left alone, so every
+        # request in the turn shares one byte-stable prefix (see WINDOW_REFILL).
+        # None means "send the whole conversation".
+        self.window_anchor: dict[str, Any] | None = None
+        # True when the last turn ended without finishing (step limit, cancellation,
+        # or an empty answer). `loca -p` turns this into a non-zero exit code.
+        self.incomplete = False
+        # Sub-agents never print their answer; the main agent does, unless the caller
+        # took over the answer channel (one-shot mode writes it to stdout itself).
+        self.emit_answer = True
         # What this runner actually did, for the report a cancelled or step-exhausted
         # sub-agent hands back (an empty result taught the parent nothing).
         self.activity: list[str] = []
@@ -145,25 +165,115 @@ class AgentRunner:
             return int(ctx * self.core.chars_per_token(self.tier) * 0.85)
         return max(2000, self.core.config.max_context_chars)
 
-    def _over_budget(self, extra_chars: int) -> bool:
-        """Whether the FULL history (not the trimmed window) still fits.
+    def _anchor_index(self) -> int:
+        """Index of the first message the window includes after the system prompt.
 
-        Measured against the whole conversation on purpose: ``_window`` always fits
-        by construction, because it drops whole messages. Pruning exists so it does
-        not have to — a stubbed old result keeps the shape of what happened while
-        freeing the bytes."""
-        return _window_chars(self.messages) + extra_chars > self._window_budget()
+        The anchor is held by identity, not position: compaction and /clear rebuild
+        ``messages`` wholesale, and an integer would then point at an unrelated
+        message. A vanished anchor means the history was rewritten, so the window
+        starts from the beginning of what is left."""
+        anchor = self.window_anchor
+        if anchor is None:
+            return 1
+        for i, msg in enumerate(self.messages):
+            if msg is anchor:
+                return max(1, i)
+        self.window_anchor = None
+        return 1
+
+    def _window_messages(self, start: int) -> list[dict[str, Any]]:
+        """``messages[start:]`` with no tool result orphaned at the front.
+
+        A step's request and its results only make sense together — llama.cpp's
+        chat templates reject a window that opens on a result whose call is gone."""
+        kept = self.messages[start:]
+        while kept and kept[0].get("role") == "tool":
+            kept = kept[1:]
+        return kept
+
+    def _fit_start(self, target_chars: int, respect_pin: bool = True) -> int:
+        """The window start whose messages cost at most ``target_chars``.
+
+        Walks back from the newest message, always keeping at least one however
+        large, then makes sure the current turn's user message is inside the result:
+        the model must never lose the statement of what it is doing, and a turn that
+        outgrows the budget on its own is what pruning and compaction are for."""
+        total = 0
+        start = len(self.messages)
+        for i in range(len(self.messages) - 1, 0, -1):
+            cost = _message_chars(self.messages[i])
+            if start < len(self.messages) and total + cost > target_chars:
+                break
+            total += cost
+            start = i
+        pin = self.turn_user_msg
+        if respect_pin and pin is not None:
+            for i, msg in enumerate(self.messages):
+                if msg is pin:
+                    start = min(start, max(1, i))
+                    break
+        # Extend backwards over results whose owning call would be left outside.
+        while start > 1 and self.messages[start].get("role") == "tool":
+            start -= 1
+        return max(1, start)
+
+    def _reanchor(self, budget: int, respect_pin: bool = True) -> None:
+        """Move the window start so the request fits, with headroom to spare.
+
+        Called only when the anchored window genuinely exceeds the budget — at a
+        turn boundary, or mid-turn as a last resort. Reclaiming down to
+        WINDOW_REFILL of the budget (rather than to the budget) is what keeps the
+        prefix stable afterwards: the alternative is re-trimming, and therefore
+        re-processing the entire prompt, on every subsequent step."""
+        start = self._fit_start(int(budget * WINDOW_REFILL), respect_pin=respect_pin)
+        kept = self._window_messages(start)
+        self.window_anchor = kept[0] if kept else None
+
+    def start_turn(self) -> None:
+        """Choose the request window for the turn that is about to run.
+
+        This is the ONLY place the window normally moves. Trimming per step (the old
+        behaviour, which the legacy `context_messages` count cap forced even with a
+        mostly-empty context window) changes the prompt prefix on every request and
+        throws away llama.cpp's prompt cache: measured on this project, steps that
+        should have prefilled ~30 new tokens re-processed 15,000-30,000 instead, at
+        20-50 seconds each."""
+        budget = self._window_budget() - _message_chars(self.messages[0])
+        start = self._anchor_index()
+        # A message-count cap is a blunt instrument next to the character budget, so
+        # it is off by default; when a user sets one, apply it at the turn boundary
+        # rather than on every request.
+        keep = self.core.config.context_messages
+        if keep and len(self.messages) - 1 > keep:
+            start = max(start, len(self.messages) - keep)
+        if start != self._anchor_index():
+            kept = self._window_messages(start)
+            self.window_anchor = kept[0] if kept else None
+        if _window_chars(self._current_window()) > budget:
+            self._reanchor(budget)
+
+    def _current_window(self) -> list[dict[str, Any]]:
+        return self._window_messages(self._anchor_index())
+
+    def _over_budget(self, extra_chars: int) -> bool:
+        """Whether the request we are about to send still fits.
+
+        Measured on the WINDOW rather than the whole conversation: messages older
+        than the anchor are not being sent, so their bytes are not the problem and
+        stubbing them out would free nothing."""
+        window = self._current_window()
+        overhead = _message_chars(self.messages[0]) + extra_chars
+        return _window_chars(window) + overhead > self._window_budget()
 
     def _ensure_room(self, schema_chars: int) -> None:
         """Make the next request fit, between steps.
 
         A turn can run 25+ tool calls, each appending a result of up to
-        ``max_output_chars``; trimming the window alone only hides that, because the
-        newest messages are the huge ones. So the oldest tool results are replaced
-        with a one-line stub (the model can re-run the tool), then old images, and
-        only then does the main agent fall back to full summarizing compaction.
-        Pruning edits content in place — ids stay put, so the transcript stays
-        valid — and never runs while a response is being generated."""
+        ``max_output_chars``. The oldest tool results IN THE WINDOW are replaced with
+        a one-line stub (the model can re-run the tool), then old images, and only
+        then does the main agent fall back to full summarizing compaction. Pruning
+        edits content in place — ids stay put, so the transcript stays valid — and
+        never runs while a response is being generated."""
         if not self._over_budget(schema_chars):
             return
 
@@ -177,7 +287,7 @@ class AgentRunner:
             pruned += self._prune_tool_results(schema_chars, protect=1)
 
         if self._over_budget(schema_chars):
-            for msg in self.messages[1:]:
+            for msg in self._current_window():
                 if msg is self.turn_user_msg or not isinstance(msg.get("content"), list):
                     continue
                 if any(
@@ -197,18 +307,31 @@ class AgentRunner:
                 "to fit the context window)[/dim]"
             )
         # Sub-agents prune only: compaction rewrites the main conversation, and a
-        # sub-agent's history is its own business.
-        if not self._is_sub and self._over_budget(schema_chars):
-            self.core.compact()
+        # sub-agent's history is its own business. A sub-agent that is still over
+        # budget drops its oldest messages instead (the anchor moves, once).
+        if self._over_budget(schema_chars):
+            if self._is_sub:
+                self._reanchor(self._window_budget() - _message_chars(self.messages[0]))
+            else:
+                self.core.compact()
 
     def _prune_tool_results(self, schema_chars: int, protect: int) -> int:
-        """Stub out old tool results, oldest first, keeping the newest ``protect``."""
-        positions = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
+        """Stub out old tool results, oldest first, keeping the newest ``protect``.
+
+        Only results inside the current window are candidates, and pruning continues
+        past the point where the request merely fits (down to WINDOW_REFILL of the
+        budget) so the next few steps need no pruning at all — each pruning pass
+        rewrites the prompt prefix, and a prefix that changes every step costs a
+        full re-prefill every step."""
+        window = self._current_window()
+        positions = [i for i, m in enumerate(window) if m.get("role") == "tool"]
         if len(positions) <= protect:
             return 0
+        budget = self._window_budget() - _message_chars(self.messages[0]) - schema_chars
+        target = int(max(0, budget) * WINDOW_REFILL)
         pruned = 0
         for i in positions[:-protect]:
-            msg = self.messages[i]
+            msg = window[i]
             content = msg.get("content") or ""
             if len(content) < PRUNE_MIN_CHARS or content.startswith(PRUNED_PREFIX):
                 continue
@@ -217,47 +340,34 @@ class AgentRunner:
                 "Run the tool again if you still need this.]"
             )
             pruned += 1
-            if not self._over_budget(schema_chars):
+            if _window_chars(self._current_window()) <= target:
                 break
         return pruned
 
     def _window(self) -> list[dict[str, Any]]:
-        """The messages to send: system + the largest recent slice that fits.
+        """The messages to send: the system prompt plus the anchored window.
 
-        Trimmed by CHARACTERS, not message count — a message-count window let one
-        long turn (25 steps × 2 messages, and up to 2× that at max effort) push the
-        user's own request out of the window while the model was still executing it,
-        so the model kept working with no statement of the task. The current turn's
-        user message is therefore pinned: if trimming would drop it, it is restated
-        at the front instead."""
+        The anchor is chosen by ``start_turn`` and then held, so consecutive requests
+        in a turn share a byte-identical prefix and the server can reuse its prompt
+        cache. It moves here only if the window has genuinely outgrown the budget and
+        neither pruning nor compaction reclaimed enough — and then it moves far, not
+        by one message, so it does not have to move again next step.
+
+        The current turn's user message is pinned: if the history no longer contains
+        it (mid-turn compaction can drop it), it is restated at the front."""
         system = self.messages[0]
-        rest = self.messages[1:]
-        keep = self.core.config.context_messages
-        if keep and len(rest) > keep:  # secondary hard cap, kept for back-compat
-            rest = rest[-keep:]
-
-        # The system prompt is fixed overhead — it comes out of the same budget but
-        # cannot be trimmed, so only the remainder is available to the conversation.
         budget = self._window_budget() - _message_chars(system)
-        total = 0
-        start = len(rest)
-        for i in range(len(rest) - 1, -1, -1):
-            cost = _message_chars(rest[i])
-            if start < len(rest) and total + cost > budget:
-                break  # always keep at least the newest message, however large
-            total += cost
-            start = i
-
-        # Never cut between an assistant's tool_calls and its results: extend
-        # backwards to include the call that owns them (a step's request and result
-        # only make sense together, and the window is invalid without the pair).
-        while start > 0 and rest[start].get("role") == "tool":
-            start -= 1
-        kept = rest[start:]
-        # Only if the history itself begins with orphaned results (e.g. right after
-        # compaction) is there nothing to extend to — then they have to go.
-        while kept and kept[0].get("role") == "tool":
-            kept = kept[1:]
+        kept = self._current_window()
+        if _window_chars(kept) > budget:
+            self._reanchor(budget)
+            kept = self._current_window()
+        if _window_chars(kept) > budget:
+            # The turn's own messages outgrew the budget and neither pruning nor
+            # compaction could reclaim enough. Dropping history (and restating the
+            # task below) is recoverable; sending a request the context window
+            # cannot hold is not.
+            self._reanchor(budget, respect_pin=False)
+            kept = self._current_window()
 
         pin = self.turn_user_msg
         if pin is not None and not any(m is pin for m in kept):
@@ -299,6 +409,10 @@ class AgentRunner:
         repair_tool_transcript(self.messages)
         self.turn_user_msg = {"role": "user", "content": user_input}
         self.messages.append(self.turn_user_msg)
+        self.incomplete = False
+        # Pick the request window ONCE, here, so every request in this turn shares a
+        # byte-stable prefix that the server's prompt cache can reuse.
+        self.start_turn()
         console = self.core.console
         base = self.core.config.subagent_max_steps if self._is_sub else self.core.config.max_steps
         max_steps = max(1, int(round(base * self.core.step_scale())))
@@ -609,6 +723,7 @@ class AgentRunner:
                     )
                     continue
                 thinking = reasoning_content_of(message) or think_text or ""
+                self.incomplete = True
                 if self._is_sub:
                     # The parent can act on what the worker DID; it cannot act on silence.
                     clean_content = self._partial("[no answer produced]")
@@ -619,8 +734,9 @@ class AgentRunner:
                     )
 
             if clean_content:
-                if self._is_sub:
-                    self._emit(f"[dim]{self._prefix}{safe(clean_content)}[/dim]")
+                if self._is_sub or not self.emit_answer:
+                    if self._is_sub:
+                        self._emit(f"[dim]{self._prefix}{safe(clean_content)}[/dim]")
                 elif md is not None:
                     _close_line()
                     md.finish()  # renders the last block; the rest already appeared
@@ -653,6 +769,7 @@ class AgentRunner:
                 self._run_tool_call(tc)
             self._drain_pending_media()
 
+        self.incomplete = True
         self._emit(f"[red]{self._prefix}Reached max tool-call steps.[/red]")
         if self._is_sub:
             # The parent must not read a partial result as a finished one.

@@ -141,7 +141,13 @@ class Config:
     # generation on a 30B local model legitimately takes many minutes, and abandoning
     # it mid-flight wastes all of that work.
     request_timeout: float = 900.0
-    context_messages: int = 40  # hard cap on recent messages kept in context
+    # Optional hard cap on how many recent messages stay in context. OFF by default:
+    # max_context_chars already bounds the window, and a count cap forced the window
+    # to slide on every request even with a nearly-empty context window — which moves
+    # the prompt prefix, voids llama.cpp's prompt cache, and made every step re-process
+    # the entire conversation (agent.AgentRunner.start_turn). When set, it is applied
+    # at turn boundaries only.
+    context_messages: int = 0
     # When the conversation exceeds this many characters (~4 chars/token), older
     # turns are summarized into a compact note instead of being silently dropped.
     max_context_chars: int = 48000
