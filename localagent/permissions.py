@@ -314,7 +314,7 @@ class PermissionManager:
     def _ask_shell(self, command: str) -> tuple[bool, str | None]:
         return self._decide(
             f"Run shell command?\n  [bold]{escape(command)}[/bold]",
-            rule=_shell_rule(self._tokens(command)),
+            rule=_shell_rule(command),
         )
 
     # -- prompt ----------------------------------------------------------
@@ -336,7 +336,11 @@ class PermissionManager:
 
         options = ["Yes — allow once", "No"]
         if rule:
-            options.insert(1, f"Yes, and always allow  {rule}")
+            # The rule can be long (an absolute path); an option line wider than the
+            # terminal wraps into the next option and makes the menu unreadable.
+            room = max(20, self.console.width - 26)
+            shown = rule if len(rule) <= room else rule[: room - 1] + "…"
+            options.insert(1, f"Yes, and always allow  {shown}")
         options.append("No — and tell Loca what to do instead")
 
         # suspend_interrupt() restores normal terminal input so this prompt can be
@@ -348,7 +352,7 @@ class PermissionManager:
                 return False, "Denied by user."
             answer = options[choice]
             if answer.startswith("Yes, and always"):
-                self._remember(rule)
+                self._remember(rule)  # the untruncated rule, not the shown label
                 return True, None
             if answer.startswith("Yes"):
                 return True, None
@@ -380,19 +384,42 @@ class PermissionManager:
 
     def _prompt(self, message: str, command: str | None = None) -> bool:
         """Boolean form of :meth:`_decide`, for callers that only need yes/no."""
-        ok, _ = self._decide(message, rule=_shell_rule(self._tokens(command or "")) if command else None)
+        ok, _ = self._decide(message, rule=_shell_rule(command) if command else None)
         return ok
 
 
-def _shell_rule(tokens: list[str] | None) -> str | None:
-    """The rule an "always allow this command" answer should write.
+def _shell_rule(command: str | None) -> str | None:
+    """The rule an "always allow this command" answer should write, or None when no
+    rule can be offered safely.
 
-    Scoped to the subcommand where there is one — approving `git status` must not
-    also approve `git push`, which is exactly the mistake a bare binary rule makes.
+    Two ways to get this wrong, both of which shipped:
+
+    * Too broad by subcommand — approving `git status` must not also approve
+      `git push`. So the rule keeps the subcommand where there is one.
+    * Too broad by chaining — the model habitually writes
+      `cd /project && python -m pytest`, whose first token is `cd`. The rule built
+      from that was `run_shell(cd /project*)`, which then matched
+      `cd /project && rm -rf .` and `cd /project && git push --force` as well.
+      A command that chains, redirects, or substitutes therefore gets NO "always"
+      option: only its own prompt, every time. (`cd <dir> && <cmd>` is unwrapped
+      before it reaches here — see tools/shell.normalize_cd — so the common case
+      still offers a rule, built from the real command.)
     """
-    if not tokens:
+    if not command or not command.strip():
+        return None
+    if _CHAINING.search(command):
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if not tokens or _ENV_ASSIGN.match(tokens[0]):
         return None
     binary = tokens[0]
+    # `-m <module>` names what actually runs, so keep it: the agent's most common
+    # command deserves a rule for `python -m pytest`, not for all of `python`.
+    if len(tokens) >= 3 and tokens[1] in ("-m", "--module"):
+        return f"run_shell({binary} {tokens[1]} {tokens[2]}*)"
     if len(tokens) >= 2 and not tokens[1].startswith("-"):
         return f"run_shell({binary} {tokens[1]}*)"
     return f"run_shell({binary}*)"

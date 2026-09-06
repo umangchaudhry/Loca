@@ -798,8 +798,9 @@ class AgentRunner:
                 )
                 self._emit(f"[dim]{self._prefix}✗ {safe(name)} (not permitted)[/dim]")
             else:
-                self.activity.append(f"{name}({_tool_args(name, args)})")
-                self._emit(f"[dim]{self._prefix}→ {name}({safe(_tool_args(name, args))})[/dim]")
+                shown = _tool_args(name, args, self.core.workspace)
+                self.activity.append(f"{name}({shown})")
+                self._emit(f"[dim]{self._prefix}→ {name}({safe(shown)})[/dim]")
                 if not self._is_sub:
                     from . import repl as _repl
 
@@ -1643,7 +1644,23 @@ def _render_transcript(messages: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _tool_args(name: str, args: dict[str, Any]) -> str:
+def _rel(path: str, workspace: Path | None) -> str:
+    """A workspace-relative path for display.
+
+    Models write absolute paths, and in a deep directory that is 100 characters of
+    prefix on every line of the transcript before anything informative appears."""
+    if not workspace or not path:
+        return path
+    try:
+        candidate = Path(path)
+        if candidate.is_absolute():
+            return str(candidate.relative_to(workspace)) or "."
+    except (ValueError, OSError):
+        pass
+    return path
+
+
+def _tool_args(name: str, args: dict[str, Any], workspace: Path | None = None) -> str:
     """One-line argument display, per tool.
 
     The generic key=value dump buried the one thing that matters (which file? which
@@ -1655,14 +1672,18 @@ def _tool_args(name: str, args: dict[str, Any]) -> str:
                 return value.strip()
         return None
 
+    def show_path(*keys: str) -> str | None:
+        found = take(*keys)
+        return _rel(found, workspace) if found else None
+
     if name in ("read_file", "read_notebook"):
-        path = take("path")
+        path = show_path("path")
         span = ""
         if args.get("start_line"):
             span = f":{args['start_line']}" + (f"-{args['end_line']}" if args.get("end_line") else "")
         return f"{path}{span}" if path else _brief_args(args)
     if name in ("write_file", "edit_file", "edit_notebook", "make_dir", "delete_path"):
-        path = take("path")
+        path = show_path("path")
         if path is None:
             return _brief_args(args)
         extra = ""
@@ -1672,13 +1693,22 @@ def _tool_args(name: str, args: dict[str, Any]) -> str:
                 extra += " append"
         return f"{path}{extra}"
     if name == "move_path":
-        return f"{take('src')} → {take('dst')}"
+        return f"{show_path('src')} → {show_path('dst')}"
     if name in ("run_shell", "run_background"):
-        command = (take("command") or "").replace("\n", " ↵ ")
-        return command[:100] + ("…" if len(command) > 100 else "")
+        from .tools.shell import normalize_cd
+
+        raw = take("command") or ""
+        # Show what will actually run: the tool strips a `cd <dir> &&` prefix into a
+        # working directory, and the display used to spend its whole 100-character
+        # budget on that path while the command itself was cut off.
+        command, cwd = normalize_cd(raw, workspace or Path("."))
+        command = command.replace("\n", " ↵ ")
+        shown = command[:100] + ("…" if len(command) > 100 else "")
+        where = _rel(cwd, workspace) if cwd else _rel(take("cwd") or "", workspace)
+        return f"{shown}  [in {where}]" if where and where != "." else shown
     if name in ("grep", "glob"):
         pattern = take("pattern") or ""
-        where = take("path", "glob")
+        where = show_path("path") or take("glob")
         return f"{pattern!r}" + (f" in {where}" if where else "")
     if name in ("web_search", "web_fetch", "browser_fetch", "deep_research"):
         return take("query", "url", "topic") or _brief_args(args)
