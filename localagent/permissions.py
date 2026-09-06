@@ -36,6 +36,17 @@ _CHAINING = re.compile(r"[;&|<>\n\r]|\$\(|\$\{|`|\bsudo\b")
 # An inline environment assignment prefix ("FOO=bar cmd") hides the real binary.
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
+# `2>&1` merges stderr into stdout. It writes nothing, runs nothing, and models
+# append it to almost every command they want to read the output of — but it counts
+# as a redirect, so it disqualified the command from the allowlist, from the
+# read-only classification, and from ever being remembered. Removing it before those
+# checks is safe: it cannot name a file (`2>out` still can, and still counts).
+_STDERR_MERGE = re.compile(r"(?<!\S)2>&1(?!\S)")
+
+
+def _without_stderr_merge(command: str) -> str:
+    return _STDERR_MERGE.sub("", command).strip()
+
 # Binaries that only read — mapped to argument prefixes that make them WRITE.
 # Deliberately absent (they can mutate or execute in ways no flag check can catch):
 #   sed  — `sed -i` edits in place
@@ -168,6 +179,7 @@ class PermissionManager:
         This gate decides two things: what plan mode allows, and (in ask mode) what
         runs without interrupting the user. Both make it a security boundary, so it
         errs toward False — an unclassifiable command just gets a prompt."""
+        command = _without_stderr_merge(command)
         if _CHAINING.search(command):
             return False
         tokens = self._tokens(command)
@@ -184,6 +196,7 @@ class PermissionManager:
         return False
 
     def _is_allowlisted(self, command: str) -> bool:
+        command = _without_stderr_merge(command)
         if _CHAINING.search(command):
             return False
         binary = self._binary_of(command)
@@ -407,6 +420,7 @@ def _shell_rule(command: str | None) -> str | None:
     """
     if not command or not command.strip():
         return None
+    command = _without_stderr_merge(command)
     if _CHAINING.search(command):
         return None
     try:

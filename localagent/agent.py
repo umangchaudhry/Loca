@@ -829,7 +829,10 @@ class AgentRunner:
                         result = f"{result}\n\n[PostToolUse hook]\n{post.output}"
                     # Show the OUTCOME, not just the invocation: watching a weak model
                     # work is most of what interrupting it early depends on.
-                    self._emit(f"[dim]{self._prefix}  ⎿ {safe(_result_summary(result))}[/dim]")
+                    self._emit(
+                        f"[dim]{self._prefix}  ⎿ "
+                        f"{safe(_result_summary(result, self.core.workspace))}[/dim]"
+                    )
         except Exception as exc:  # never leave the transcript half-written
             result = f"Error: internal failure running {name}: {type(exc).__name__}: {exc}"
             self._emit(f"[yellow]{self._prefix}⎿ {safe(result)}[/yellow]")
@@ -1730,9 +1733,14 @@ def _tool_args(name: str, args: dict[str, Any], workspace: Path | None = None) -
     return _brief_args(args)
 
 
-def _result_summary(result: str) -> str:
-    """A one-line summary of a tool result, for the ⎿ line under the call."""
+def _result_summary(result: str, workspace: Path | None = None) -> str:
+    """A one-line summary of a tool result, for the ⎿ line under the call.
+
+    Workspace paths are shortened for display only — the model still receives the
+    absolute path in the result itself, which is what keeps it unambiguous."""
     text = (result or "").strip()
+    if workspace:
+        text = text.replace(str(workspace) + "/", "").replace(str(workspace), ".")
     if not text:
         return "(no output)"
     lines = text.splitlines()

@@ -102,7 +102,7 @@ def test_no_always_allow_rule_is_offered_for_a_chained_command():
     for command in (
         "cd /project && rm -rf .",
         "git status && git push",
-        "python -m pytest -q 2>&1",
+        "pytest -q > results.txt",
         "FOO=1 rm -rf x",
         "sudo rm -rf /",
         "",
@@ -178,3 +178,45 @@ def test_paths_in_tool_lines_are_workspace_relative(tmp_path):
     ) == "x.py"
     # A path outside the workspace stays absolute — that is the point of showing it.
     assert _tool_args("read_file", {"path": "/etc/hosts"}, tmp_path) == "/etc/hosts"
+
+
+# -- `2>&1` is not a reason to interrupt the user ------------------------------
+#
+# Models append `2>&1` to almost every command whose output they want to read. It
+# merges stderr into stdout: it writes nothing and runs nothing. But it is a
+# redirect, so it disqualified the command from the allowlist, from the read-only
+# classification, and from being remembered — verified live, where a test run in ask
+# mode was offered no "always allow" option at all.
+
+def test_a_stderr_merge_still_allows_a_rule_to_be_offered():
+    assert _shell_rule("python -m pytest -q 2>&1") == "run_shell(python -m pytest*)"
+    assert _shell_rule("git status 2>&1") == "run_shell(git status*)"
+    # ...and the rule it writes still matches the command as the model wrote it.
+    rules = PermissionRules([_shell_rule("python -m pytest -q 2>&1")], [], [])
+    assert rules.evaluate("run_shell", "python -m pytest tests/ -v 2>&1") == "allow"
+
+
+def test_a_real_redirect_still_blocks_a_rule():
+    for command in ("pytest > out.txt", "cat x 2>err.log", "ls | tee out"):
+        assert _shell_rule(command) is None
+
+
+def test_a_stderr_merge_stays_readonly_and_allowlistable(tmp_path):
+    import io
+    import sys
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from localagent.config import Config
+    from localagent.permissions import PermissionManager
+
+    m = PermissionManager(
+        Config(workspace=str(tmp_path), permission_mode="allowlist"),
+        Console(file=io.StringIO()), tmp_path,
+    )
+
+    assert m.is_read_only("cat notes.md 2>&1") is True
+    assert m.gate_shell("python -m pytest -q 2>&1")[0] is True   # allowlisted
+    assert m.is_read_only("cat notes.md 2>out.txt") is False     # a real redirect
+    del sys, SimpleNamespace
