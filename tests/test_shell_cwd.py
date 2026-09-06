@@ -14,6 +14,7 @@ The harness now unwraps the prefix into a working directory (`normalize_cd`) and
 refuses to offer an "always" rule for anything that still chains.
 """
 
+import shutil
 import sys
 from types import SimpleNamespace
 
@@ -74,11 +75,13 @@ def test_run_shell_executes_in_the_cd_target(make_agent, tmp_path):
 
 def test_a_cd_prefixed_command_can_now_be_allowlisted(make_agent, tmp_path):
     """The point of the exercise: in allowlist mode this used to chain, so it was
-    refused with no tty; now the allowlist sees `python`."""
+    refused with no tty; now the allowlist sees `python3`."""
+    if shutil.which("python3") is None:  # pragma: no cover - depends on the machine
+        pytest.skip("no python3 on PATH")
     reg = make_agent(permission_mode="allowlist").registry
 
     out = reg.execute(
-        "run_shell", {"command": f"cd {tmp_path} && python -c \"print('ran')\""}
+        "run_shell", {"command": f"cd {tmp_path} && python3 -c \"print('ran')\""}
     )
 
     assert "ran" in out and "(exit code: 0)" in out
@@ -203,8 +206,6 @@ def test_a_real_redirect_still_blocks_a_rule():
 
 def test_a_stderr_merge_stays_readonly_and_allowlistable(tmp_path):
     import io
-    import sys
-    from types import SimpleNamespace
 
     from rich.console import Console
 
@@ -219,4 +220,3 @@ def test_a_stderr_merge_stays_readonly_and_allowlistable(tmp_path):
     assert m.is_read_only("cat notes.md 2>&1") is True
     assert m.gate_shell("python -m pytest -q 2>&1")[0] is True   # allowlisted
     assert m.is_read_only("cat notes.md 2>out.txt") is False     # a real redirect
-    del sys, SimpleNamespace

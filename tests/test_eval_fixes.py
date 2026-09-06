@@ -163,8 +163,6 @@ def test_the_default_tier_evicts_before_it_bypasses(tmp_path, monkeypatch):
     """The default tier still always loads, but only after everything else has been
     freed — the bypass used to sit above the eviction pass, so two big models stayed
     resident far over the GPU budget."""
-    import time
-
     from tests.test_servers import _FakeProc, _fixed_budget, _health_ok, _mgr, _spec
     from localagent import servers
     from localagent.config import Config
@@ -182,7 +180,6 @@ def test_the_default_tier_evicts_before_it_bypasses(tmp_path, monkeypatch):
 
     assert "small" not in mgr._servers          # freed first...
     assert mgr._servers["large"].effective_ctx == 8192  # ...and the default still loads
-    del time
 
 
 # -- edit_file's not-found message ---------------------------------------------
