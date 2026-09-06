@@ -117,8 +117,6 @@ narrowing the gap with a frontier coding agent):
   the library. Cheap: markdown in `localagent/builtins/skills/`, the mechanism already ships.
 - **Worktree isolation for parallel edits** — `spawn_agents` agents share the filesystem, so
   two concurrent file-mutating sub-agents can corrupt each other. Top *correctness* gap.
-- **Edit checkpoint / undo** — a bad edit from a weak model has no rollback but git; a
-  per-turn snapshot (and a `/undo`) would be a real safety net.
 - **The checklist tool is still ignored** — `update_todos` went unused across five
   multi-step tasks in a live evaluation, and sharpening the prompt ("make it your FIRST
   call") did not change that on Qwen3.6-35B. If it matters, it needs a harness nudge
@@ -132,6 +130,11 @@ narrowing the gap with a frontier coding agent):
 
 Residual caveats on work already shipped:
 
+- **Checkpoints / `/undo`** cover the file tools (write/edit/move/delete/notebook) but
+  not `run_shell`: a shell command can write anything and tracking it would mean
+  snapshotting the workspace on every command. `/undo` states the gap. Snapshots are
+  bounded by `checkpoint_keep` and `checkpoint_max_mb`; an oversized file is named as
+  skipped rather than silently dropped.
 - **The `cd` habit** is undone at the tool boundary (`tools/shell.normalize_cd`) rather than
   by prompting, because the prompt asks for `cwd` and the model writes `cd` anyway. A
   command that still chains after unwrapping gets no "always allow" option at all — safe,

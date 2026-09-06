@@ -28,6 +28,11 @@ show_reasoning = false          # stream the model's thinking, dimmed (Ctrl-O to
 # allow_rules = ["run_shell(git status*)", "run_shell(ls*)"]
 # deny_rules  = ["run_shell(git push*)", "write_file(*.env)", "delete_path(*)"]
 # ask_rules   = ["run_shell(git commit*)"]
+# Per-turn file checkpoints: /undo puts back what the last turn changed. Covers the
+# file tools, not files written by a shell command.
+checkpoints = true
+checkpoint_keep = 10            # how many recent turns stay undoable
+checkpoint_max_mb = 64          # skip snapshotting files/trees larger than this
 effort = "medium"               # low | medium | high | max (tier choice + thoroughness)
 plan_mode = false               # start read-only; investigate then present a plan
 stream = true                   # stream model output token-by-token

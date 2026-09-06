@@ -11,6 +11,17 @@ def quiet_console():
     return Console(file=io.StringIO(), force_terminal=False)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_loca_home(tmp_path, monkeypatch):
+    """No test may write into the developer's real ~/.loca.
+
+    Sessions, autosaves and per-turn checkpoints are all keyed off this directory,
+    so without the override every Agent built by a test left a directory behind in
+    the user's home.
+    """
+    monkeypatch.setenv("LOCA_SESSIONS_DIR", str(tmp_path / "loca-home" / "sessions"))
+
+
 @pytest.fixture
 def make_agent(tmp_path, monkeypatch):
     """Build a hermetic Agent: temp workspace, empty models dir, no global memory,

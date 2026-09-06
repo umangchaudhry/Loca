@@ -47,6 +47,7 @@ HELP = """\
   /agents          List named sub-agents (.loca/agents/*.md)
   /hooks           List configured lifecycle hooks (and rejected entries)
   /todos           Show the current task checklist
+  /undo \\[turn]     Revert the file changes of the last turn (/undo list to see them)
   /compact         Summarize older turns to free up context now
   /context, /cost  Show context-window usage and token estimates
   /save \\[name]     Save the conversation
@@ -359,6 +360,22 @@ def _slash(agent: Agent, line: str) -> bool | PendingTurn:
             console.print(Panel(Text(mem.read_text(encoding="utf-8")), title=str(mem)))
         else:
             console.print(f"[dim]No memory file at {mem}[/dim]")
+    elif cmd == "/undo":
+        if arg in ("list", "ls", "show"):
+            console.print(agent.checkpoint_report())
+        else:
+            turn = None
+            if arg:
+                try:
+                    turn = int(arg.lstrip("t#"))
+                except ValueError:
+                    console.print(
+                        f"[red]/undo takes a turn number or 'list', not {safe(arg)}.[/red]"
+                    )
+                    return True
+            # markup=False, so the message must not be escaped as well: doing both
+            # printed a literal "\[dim]" in the transcript.
+            console.print(agent.undo(turn), markup=False, highlight=False)
     elif cmd == "/todos":
         if not agent.todos:
             console.print("[dim]No todos.[/dim]")

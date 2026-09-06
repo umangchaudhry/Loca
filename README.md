@@ -122,6 +122,10 @@ before anything that changes your machine.** Type `/help` to see all commands.
 - **Memory** — keep project notes and rules in an **`AGENTS.md`** file; Loca reads it every
   session. A global `~/.loca/AGENTS.md` applies everywhere, and a per-project `AGENTS.md`
   adds to it.
+- **Undo** (`/undo`) — every turn that touches files is checkpointed first, so one
+  command puts back what the last turn changed. `/undo list` shows what is undoable and
+  `/undo <turn>` rewinds further back. It covers the file tools, not files a shell
+  command wrote.
 - **Sessions** — `/save` and `/resume` to continue later (or `loca --resume <name>`).
 - **Mention files** — type `@path/to/file` to pull a file (or an image, for vision models)
   into your message.

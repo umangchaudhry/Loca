@@ -192,6 +192,12 @@ class Config:
     bell: bool = True  # ring the terminal bell when a slow turn finishes
     render_markdown: bool = True  # render the model's answers as Markdown (code blocks, lists)
     require_read_before_edit: bool = True  # refuse editing/overwriting a file not read this session
+    # Per-turn file checkpoints, so /undo can put a bad edit back. Covers the file
+    # tools (write/edit/move/delete/notebook); a shell command that writes files is
+    # not tracked. Snapshots live outside the workspace, under ~/.loca/checkpoints.
+    checkpoints: bool = True
+    checkpoint_keep: int = 10        # how many recent turns stay undoable
+    checkpoint_max_mb: int = 64      # skip snapshotting anything larger than this
     max_steps: int = 25  # max tool-call iterations per user turn (main agent)
     subagent_max_steps: int = 15  # max tool-call iterations for a sub-agent
     max_subagent_depth: int = 2  # how deep sub-agents may spawn sub-agents

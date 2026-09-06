@@ -21,6 +21,7 @@ from rich.markdown import Markdown
 
 from .agentdefs import AgentDefManager
 from .background import BackgroundManager
+from .checkpoints import CheckpointStore
 from .commands import CommandManager
 from .config import Config, EFFORT_PROFILES
 from .display import safe
@@ -945,12 +946,26 @@ class Agent:
         self._tls = threading.local()
         self.permissions.io_lock = self.io_lock
 
+        # Per-turn checkpoints so a bad edit can be taken back (/undo). Kept beside
+        # the session snapshots, outside the workspace: a store inside the project
+        # would show up in git status and in the agent's own searches.
+        from .session import project_dir
+
+        self.checkpoints = CheckpointStore(
+            root=project_dir(self.workspace, create=False) / "checkpoints",
+            workspace=self.workspace,
+            keep=config.checkpoint_keep,
+            max_bytes=max(0, config.checkpoint_max_mb) * 1024 * 1024,
+            enabled=config.checkpoints,
+        )
+
         ctx = ToolContext(
             config=config,
             console=self.console,
             permissions=self.permissions,
             workspace=self.workspace,
             skills=self.skills,
+            checkpoints=self.checkpoints,
         )
         self.registry = build_registry(ctx)
         ctx.core = self  # let spawn_agent / set_model reach back into the session
@@ -1280,6 +1295,10 @@ class Agent:
         self.cancel.clear()  # a cancellation belongs to the turn it interrupted
         self.maybe_compact()
         text = _content_text(user_input)
+        # Open a checkpoint for this turn. Nothing is written unless a file tool
+        # changes something, and an interrupted turn still closes below — that is
+        # exactly when the user is most likely to want /undo.
+        self.checkpoints.begin(text)
         submit = self.hooks.run("UserPromptSubmit", payload={"prompt": text})
         if submit.output:
             note = f"\n\n[context from UserPromptSubmit hook]\n{submit.output}"
@@ -1297,11 +1316,90 @@ class Agent:
             self.main.tier = tier
             if self.config.routing_mode == "auto" and len(self.models.tiers()) > 1:
                 self.console.print(f"[dim](routing → {tier})[/dim]")
-        result = self.main.run(user_input)
+        try:
+            result = self.main.run(user_input)
+        finally:
+            saved = self.checkpoints.finish()
+            if saved is not None:
+                self.console.print(
+                    f"[dim](checkpointed {len(saved.paths())} file(s) — /undo reverts "
+                    "this turn)[/dim]"
+                )
         stop = self.hooks.run("Stop", payload={"final": result[:2000]})
         if stop.output:
             self.console.print(f"[dim][Stop hook] {safe(stop.output)}[/dim]")
         return result
+
+    def undo(self, turn: int | None = None) -> str:
+        """Put back the files a turn changed (and every turn after it).
+
+        The conversation is deliberately left alone — the model needs to know what it
+        did — but it is told the changes are gone, so it does not keep building on
+        edits that no longer exist.
+        """
+        if not self.config.checkpoints:
+            return "Checkpoints are turned off (`checkpoints = false`), so there is nothing to undo."
+        saved = self.checkpoints.all()
+        if not saved:
+            return (
+                "Nothing to undo: no turn in this session has changed a file yet. "
+                "(Files written by a shell command are not tracked.)"
+            )
+        if turn is not None and not any(cp.turn == turn for cp in saved):
+            available = ", ".join(str(cp.turn) for cp in saved)
+            return f"No checkpoint for turn {turn}. Available: {available}."
+        target = next(cp for cp in saved if turn is None or cp.turn == turn) if turn else saved[-1]
+        undoing = [cp for cp in saved if cp.turn >= target.turn]
+        restored, problems = self.checkpoints.restore_to(target.turn)
+
+        # The files are back; make sure the model knows, or it will keep editing
+        # against a version that no longer exists.
+        if restored:
+            self.main.messages.append({
+                "role": "user",
+                "content": (
+                    "[Loca] The user ran /undo: the file changes from "
+                    + (
+                        "your previous turn" if len(undoing) == 1
+                        else f"your previous {len(undoing)} turns"
+                    )
+                    + " have been reverted on disk. Those files are back to their "
+                    "earlier contents — do not assume your edits are present. Read a "
+                    "file again before editing it."
+                ),
+            })
+            # Those files must be re-read before they can be edited again.
+            for path in restored:
+                self.registry.ctx.forget_seen(Path(path.rstrip("/")))
+
+        lines = [
+            f"Undid {len(undoing)} turn(s), restoring {len(restored)} path(s):"
+        ] + [f"  {_rel(p, self.workspace)}" for p in restored[:20]]
+        if len(restored) > 20:
+            lines.append(f"  … and {len(restored) - 20} more")
+        if problems:
+            lines.append("Could not restore:")
+            lines.extend(f"  {p}" for p in problems)
+        # Plain text on purpose: the caller prints this with markup disabled, so
+        # style tags here would show up literally, escaped, in the transcript.
+        lines.append("Note: files changed by shell commands are not checkpointed.")
+        return "\n".join(lines)
+
+    def checkpoint_report(self) -> str:
+        """What /undo would revert, newest last."""
+        saved = self.checkpoints.all()
+        if not saved:
+            return "No checkpoints yet in this session (no turn has changed a file)."
+        lines = ["[bold]Checkpoints[/bold] [dim](newest last; /undo <turn> rewinds to before it)[/dim]"]
+        for cp in saved:
+            lines.append(f"  {safe(cp.describe())}")
+            for path in cp.paths()[:6]:
+                lines.append(f"      {safe(_rel(path, self.workspace))}")
+            if len(cp.paths()) > 6:
+                lines.append(f"      … and {len(cp.paths()) - 6} more")
+            for skipped in cp.skipped:
+                lines.append(f"      [yellow]{safe(skipped)} (not snapshotted)[/yellow]")
+        return "\n".join(lines)
 
     def run_skill(self, name: str, arg: str) -> str:
         """Invoke a skill by name (the /<skill-name> path): load its full instructions
