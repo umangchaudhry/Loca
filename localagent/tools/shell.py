@@ -2,16 +2,63 @@
 
 from __future__ import annotations
 
+import re
+import shlex
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from ..background import kill_tree, popen_kwargs
 from .base import Tool, ToolContext
 
+# `cd <dir> && <real command>` — the shape models write constantly, however clearly
+# the prompt asks them to pass `cwd` instead. Left alone it is corrosive: the command
+# CHAINS, so it can never be allowlisted and is never classified read-only; the
+# permission prompt offers to "always allow" a rule built from `cd <dir>*`, which
+# would then match anything at all run in that directory; and the transcript's
+# 100-character tool line is spent on an absolute path instead of the command. So the
+# harness undoes it (agent.py's display does the same, via normalize_cd).
+_CD_PREFIX = re.compile(
+    r"""^cd\s+(?P<dir>'[^']*'|"[^"]*"|[^\s;&|<>()]+)\s*&&\s*(?P<rest>\S.*)$""",
+    re.DOTALL,
+)
+_MAX_CD_HOPS = 3  # `cd a && cd b && cmd` is silly but cheap to unwrap
+
+
+def normalize_cd(command: str, base: Path | str) -> tuple[str, str | None]:
+    """Rewrite ``cd <dir> && <cmd>`` as ``<cmd>`` plus a working directory.
+
+    Returns ``(command, cwd_or_None)``. Only rewrites when the directory really
+    exists, so a command that would have failed still fails the same way, and only
+    for a single unquoted-or-simply-quoted path — anything more elaborate is left
+    exactly as the model wrote it.
+    """
+    cwd: str | None = None
+    for _ in range(_MAX_CD_HOPS):
+        m = _CD_PREFIX.match(command.strip())
+        if m is None:
+            break
+        raw = m.group("dir")
+        try:
+            target = shlex.split(raw)[0] if raw[:1] in "'\"" else raw
+        except ValueError:
+            break
+        path = Path(target).expanduser()
+        if not path.is_absolute():
+            path = Path(cwd or base) / path
+        if not path.is_dir():
+            break
+        cwd = str(path)
+        command = m.group("rest").strip()
+    return command, cwd
+
 
 def _run_shell(args: dict[str, Any], ctx: ToolContext) -> str:
     command = args["command"].strip()
+    if not command:
+        return "Error: empty command."
+    command, cd_target = normalize_cd(command, ctx.resolve(args.get("cwd", ".")))
     if not command:
         return "Error: empty command."
 
@@ -29,7 +76,7 @@ def _run_shell(args: dict[str, Any], ctx: ToolContext) -> str:
     if not ok:
         return reason or "Denied: command was not run."
 
-    cwd = ctx.resolve(args.get("cwd", "."))
+    cwd = Path(cd_target) if cd_target else ctx.resolve(args.get("cwd", "."))
     timeout = int(args.get("timeout") or ctx.config.shell_timeout)
     proc = subprocess.Popen(
         command,
@@ -78,7 +125,9 @@ TOOLS = [
         description=(
             "Run a shell command on the local machine and return its stdout, stderr, and exit code. "
             "Use this for any CLI task: git, build tools, package managers, file inspection, scripts, etc. "
-            "Commands run in the workspace directory by default. Prefer a single command per call."
+            "Commands run in the workspace directory by default; pass `cwd` to run somewhere else "
+            "instead of prefixing `cd ... &&` (a chained command cannot be allowlisted, so it "
+            "interrupts the user for approval). Prefer a single command per call."
         ),
         parameters={
             "type": "object",

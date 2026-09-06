@@ -27,6 +27,9 @@ class ToolContext:
     # Back-reference to the owning session (an agent.Agent). Set after the
     # registry is built; used by the sub-agent and model-config tools.
     core: Any = None
+    # Per-turn file checkpoints (a checkpoints.CheckpointStore), so /undo can put a
+    # bad edit back. Set with the registry; None disables recording.
+    checkpoints: Any = None
     # Files the model has actually read (or had attached) this session, mapped to
     # what was on disk at the time: (mtime_ns, size, whether the WHOLE file was
     # shown). Used to ground edits — a write/edit to a file not in here is refused
@@ -92,6 +95,26 @@ class ToolContext:
         if require_full and not full:
             return "only partly read"
         return "seen"
+
+    def snapshot(self, path: Path) -> None:
+        """Record what ``path`` holds now, before this tool changes it.
+
+        Call it after the permission gate and immediately before the write: a denied
+        action changes nothing and should leave no checkpoint entry."""
+        store = self.checkpoints
+        if store is not None:
+            store.snapshot(path)
+
+    def snapshot_new_dir(self, path: Path) -> None:
+        store = self.checkpoints
+        if store is not None:
+            store.snapshot_new_dir(path)
+
+    def mark_deleted(self, path: Path) -> None:
+        """Say that the path just snapshotted is being removed, not rewritten."""
+        store = self.checkpoints
+        if store is not None:
+            store.mark_deleted(path)
 
     def truncate(self, text: str, limit: int | None = None) -> str:
         limit = limit or self.config.max_output_chars

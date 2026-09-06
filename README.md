@@ -101,8 +101,10 @@ before anything that changes your machine.** Type `/help` to see all commands.
 - **Effort** (`/effort low|medium|high|max`) — how thoroughly Loca works: which model it
   leans on, how many steps it takes, and **how much it reasons** (effort scales gpt-oss's
   reasoning level; the thinking models reason on every turn).
-- **Thinking** — the model's reasoning streams dimmed before it acts, so you can see *why*
-  it's doing something. It's genuine model reasoning, not a placeholder.
+- **Thinking** — press **Ctrl-O** to stream the model's reasoning, dimmed, as it works,
+  so you can see *why* it's doing something. It's genuine model reasoning, not a
+  placeholder. It's hidden by default (the toolbar's `✻ thinking · 12s` already tells you
+  it's alive); `show_reasoning = true` in your config turns it on for every session.
 - **Switch models** (`/model`, `/models`) — change models mid-conversation, or just say
   "use the small model."
 - **Sub-agents** — Loca spins up focused helpers to handle parts of a task, sometimes in
@@ -120,6 +122,10 @@ before anything that changes your machine.** Type `/help` to see all commands.
 - **Memory** — keep project notes and rules in an **`AGENTS.md`** file; Loca reads it every
   session. A global `~/.loca/AGENTS.md` applies everywhere, and a per-project `AGENTS.md`
   adds to it.
+- **Undo** (`/undo`) — every turn that touches files is checkpointed first, so one
+  command puts back what the last turn changed. `/undo list` shows what is undoable and
+  `/undo <turn>` rewinds further back. It covers the file tools, not files a shell
+  command wrote.
 - **Sessions** — `/save` and `/resume` to continue later (or `loca --resume <name>`).
 - **Mention files** — type `@path/to/file` to pull a file (or an image, for vision models)
   into your message.

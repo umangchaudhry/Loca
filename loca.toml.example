@@ -14,20 +14,25 @@ api_key = "lm-studio"          # LM Studio ignores this; the SDK just needs a va
 model = ""                      # used when no tiers/gguf are configured; "" = auto-detect
 temperature = 0.2
 max_tokens = 8192               # per-response cap incl. thinking; effort scales it (½× low … 2× max)
-context_messages = 40           # hard cap on recent messages kept in context
+context_messages = 0            # optional cap on messages kept (0 = off; chars bound it)
 max_context_chars = 48000       # over this, older turns are summarized (not dropped)
 compact_keep_recent = 6         # recent messages kept verbatim when compacting
 
 # --- Agent behaviour ---
 permission_mode = "ask"         # ask | allowlist | auto
 restrict_to_workspace = true    # prompt before touching files outside the workspace
-show_reasoning = true           # show <think> reasoning (dimmed) from local models
+show_reasoning = false          # stream the model's thinking, dimmed (Ctrl-O toggles it live)
 # Fine-grained rules that override the mode (precedence: deny > ask > allow).
 # Form: "Tool(glob)" or "Tool". Aliases: Bash/Shell=run_shell, Write=write_file,
 # Edit=edit_file, Read=read_file, or "*" for any tool.
 # allow_rules = ["run_shell(git status*)", "run_shell(ls*)"]
 # deny_rules  = ["run_shell(git push*)", "write_file(*.env)", "delete_path(*)"]
 # ask_rules   = ["run_shell(git commit*)"]
+# Per-turn file checkpoints: /undo puts back what the last turn changed. Covers the
+# file tools, not files written by a shell command.
+checkpoints = true
+checkpoint_keep = 10            # how many recent turns stay undoable
+checkpoint_max_mb = 64          # skip snapshotting files/trees larger than this
 effort = "medium"               # low | medium | high | max (tier choice + thoroughness)
 plan_mode = false               # start read-only; investigate then present a plan
 stream = true                   # stream model output token-by-token

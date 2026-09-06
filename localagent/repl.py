@@ -34,6 +34,7 @@ BUILTIN_COMMANDS = {
     "doctor": "Diagnose model servers (memory, state, logs)",
     "hooks": "List configured lifecycle hooks",
     "todos": "Show the task checklist", "compact": "Summarize older turns",
+    "undo": "Revert the last turn's file changes",
     "context": "Show context usage", "cost": "Show context usage",
     "save": "Save the conversation", "resume": "Resume a saved conversation",
     "sessions": "List saved conversations", "clear": "Clear the conversation",

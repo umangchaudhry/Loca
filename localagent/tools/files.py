@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -237,6 +238,7 @@ def _write_file(args: dict[str, Any], ctx: ToolContext) -> str:
         )
         if not ok:
             return reason or "Denied: file was not written."
+        ctx.snapshot(path)
         with path.open("ab") as fh:
             fh.write(content.encode("utf-8"))
         # An appended-to file has NOT been fully seen (the model never read the head),
@@ -249,6 +251,7 @@ def _write_file(args: dict[str, Any], ctx: ToolContext) -> str:
     ok, reason = ctx.permissions.gate_path("write_file", path, f"{action} {path} ({len(content)} chars)")
     if not ok:
         return reason or "Denied: file was not written."
+    ctx.snapshot(path)  # records "did not exist" for a new file, so undo removes it
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     ctx.mark_seen(path)  # the model now knows this file's contents exactly
@@ -270,7 +273,28 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     text = path.read_text(encoding="utf-8")
     count = text.count(old)
     if count == 0:
-        return "Error: old_string not found in file. Read the file first to copy exact text."
+        # Weak models read "not found" as a refusal: in one recorded session the model
+        # concluded "the edit was denied by the permission layer", announced that to
+        # the user, and rewrote the file with `sed -i` through run_shell instead. Say
+        # plainly that nothing was blocked, and say what actually differs.
+        hint = ""
+        stripped = old.strip()
+        if stripped and stripped in text:
+            hint = (
+                " The text IS present, but your old_string's leading or trailing "
+                "whitespace differs — copy the line exactly, including its indentation."
+            )
+        elif stripped and re.sub(r"\s+", " ", stripped) in re.sub(r"\s+", " ", text):
+            hint = (
+                " A whitespace-normalized version of it is present — your line breaks "
+                "or indentation do not match the file."
+            )
+        return (
+            f"Error: old_string was NOT FOUND in {path}. Nothing was blocked and this "
+            f"is not a permission problem — the text does not match the file's current "
+            f"contents.{hint} Call read_file on it, copy the exact text (without "
+            "read_file's line-number prefix), and retry."
+        )
     if count > 1 and not args.get("replace_all", False):
         return (
             f"Error: old_string is not unique ({count} matches). Provide more "
@@ -282,6 +306,7 @@ def _edit_file(args: dict[str, Any], ctx: ToolContext) -> str:
     if not ok:
         return reason or "Denied: file was not edited."
     was_full = ctx.seen_full(path)
+    ctx.snapshot(path)
     path.write_text(new_text, encoding="utf-8")
     # Re-stamp so the edit itself doesn't read as "changed on disk", but an edit
     # reveals nothing new: a file only partly read stays partly read.
@@ -310,6 +335,7 @@ def _make_dir(args: dict[str, Any], ctx: ToolContext) -> str:
     ok, reason = ctx.permissions.gate_path("make_dir", path, f"Create directory {path}")
     if not ok:
         return reason or "Denied."
+    ctx.snapshot_new_dir(path)
     path.mkdir(parents=True, exist_ok=True)
     return f"Created directory {path}"
 
@@ -327,6 +353,10 @@ def _move_path(args: dict[str, Any], ctx: ToolContext) -> str:
         return reason or "Denied."
     was_full = ctx.seen_full(src)
     seen = ctx.is_seen(src)
+    # Both ends: the source disappears and the destination may be overwritten.
+    ctx.snapshot(src)
+    ctx.mark_deleted(src)
+    ctx.snapshot(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dst))
     # Carry the grounding state across the rename, and drop it for the old path:
@@ -352,6 +382,8 @@ def _delete_path(args: dict[str, Any], ctx: ToolContext) -> str:
     )
     if not ok:
         return reason or "Denied."
+    ctx.snapshot(path)  # a directory is copied whole; /undo puts the tree back
+    ctx.mark_deleted(path)
     if path.is_dir():
         shutil.rmtree(path)
     else:

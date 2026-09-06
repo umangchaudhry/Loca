@@ -37,16 +37,21 @@ def sessions_dir() -> Path:
     return path
 
 
-def project_dir(workspace: Path | str) -> Path:
+def project_dir(workspace: Path | str, create: bool = True) -> Path:
     """Where this project's automatic snapshots go.
 
     Keyed by a hash of the absolute path so two projects never share a snapshot —
     resuming the wrong conversation in the wrong directory is worse than not resuming.
+    ``create=False`` just computes the path: callers that may never write anything
+    (the checkpoint store, for a session that changes no files) should not leave an
+    empty directory behind merely for having started.
     """
     resolved = str(Path(workspace).expanduser().resolve())
     digest = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:12]
-    path = sessions_dir() / f"p-{digest}"
-    path.mkdir(parents=True, exist_ok=True)
+    base = Path(os.environ.get("LOCA_SESSIONS_DIR") or Path.home() / ".loca" / "sessions")
+    path = base / f"p-{digest}"
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 

@@ -103,12 +103,20 @@ def test_run_skill_substitutes_arguments_and_runs_a_turn(make_agent, tmp_path):
 
 
 def test_slash_invokes_skill_via_run_skill(make_agent, tmp_path):
+    """`_slash` hands the turn back rather than running it inline, so a skill gets
+    the same live input area, interrupt handling and autosave as a typed message
+    (see tests/test_slash_turns.py)."""
     import localagent.cli as cli
 
     _write_skill(tmp_path / ".loca" / "skills", "house", "Find housing.", "Research $ARGUMENTS.")
     agent = make_agent()
     calls = {}
     agent.run_skill = lambda name, arg: calls.update(name=name, arg=arg)
-    keep_going = cli._slash(agent, "/house Omaha, NE")
-    assert keep_going is True
+
+    outcome = cli._slash(agent, "/house Omaha, NE")
+
+    assert isinstance(outcome, cli.PendingTurn)
+    assert outcome is not False  # the REPL keeps going
+    assert calls == {}
+    outcome.run()
     assert calls == {"name": "house", "arg": "Omaha, NE"}

@@ -141,7 +141,13 @@ class Config:
     # generation on a 30B local model legitimately takes many minutes, and abandoning
     # it mid-flight wastes all of that work.
     request_timeout: float = 900.0
-    context_messages: int = 40  # hard cap on recent messages kept in context
+    # Optional hard cap on how many recent messages stay in context. OFF by default:
+    # max_context_chars already bounds the window, and a count cap forced the window
+    # to slide on every request even with a nearly-empty context window — which moves
+    # the prompt prefix, voids llama.cpp's prompt cache, and made every step re-process
+    # the entire conversation (agent.AgentRunner.start_turn). When set, it is applied
+    # at turn boundaries only.
+    context_messages: int = 0
     # When the conversation exceeds this many characters (~4 chars/token), older
     # turns are summarized into a compact note instead of being silently dropped.
     max_context_chars: int = 48000
@@ -178,10 +184,20 @@ class Config:
     deny_rules: list[str] = field(default_factory=list)
     ask_rules: list[str] = field(default_factory=list)
     restrict_to_workspace: bool = True  # prompt for file access outside the workspace
-    show_reasoning: bool = True  # show <think> reasoning (dimmed) from local models
+    # Show the model's thinking, dimmed, as it streams. Off by default: the toolbar
+    # already reports "✻ thinking · 12s", and with it on every step of a turn was
+    # narrated twice — once in the reasoning channel and again in the answer channel
+    # ("Now let me run the tests." / "Let me run the tests:"). Ctrl-O toggles it live.
+    show_reasoning: bool = False
     bell: bool = True  # ring the terminal bell when a slow turn finishes
     render_markdown: bool = True  # render the model's answers as Markdown (code blocks, lists)
     require_read_before_edit: bool = True  # refuse editing/overwriting a file not read this session
+    # Per-turn file checkpoints, so /undo can put a bad edit back. Covers the file
+    # tools (write/edit/move/delete/notebook); a shell command that writes files is
+    # not tracked. Snapshots live outside the workspace, under ~/.loca/checkpoints.
+    checkpoints: bool = True
+    checkpoint_keep: int = 10        # how many recent turns stay undoable
+    checkpoint_max_mb: int = 64      # skip snapshotting anything larger than this
     max_steps: int = 25  # max tool-call iterations per user turn (main agent)
     subagent_max_steps: int = 15  # max tool-call iterations for a sub-agent
     max_subagent_depth: int = 2  # how deep sub-agents may spawn sub-agents

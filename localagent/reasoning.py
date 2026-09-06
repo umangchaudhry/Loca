@@ -23,6 +23,16 @@ def strip_reasoning(text: str | None) -> tuple[str, str]:
     return clean, reasoning
 
 
+def strip_reasoning_tags(text: str) -> str:
+    """Drop bare <think>/</think> markers from text that is ALREADY known to be
+    reasoning. llama.cpp returns a model's thinking in a separate
+    ``reasoning_content`` field, and some chat templates leave the opening marker
+    inside it — which showed up in the transcript as a lone "<think>" line."""
+    if not text:
+        return text
+    return _CLOSE_RE.sub("", _OPEN_RE.sub("", text))
+
+
 def _split_partial(s: str) -> tuple[str, str]:
     """Split off a trailing fragment that might be the start of a tag like '<thi'."""
     i = s.rfind("<")

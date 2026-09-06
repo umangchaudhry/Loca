@@ -224,13 +224,58 @@ def _web_search(args: dict[str, Any], ctx: ToolContext) -> str:
     return ctx.truncate(f"Search results for {query!r}:\n\n" + "\n".join(lines))
 
 
+# How much text before a `find` match to include, so the model sees the heading and
+# not just the middle of a sentence.
+_FIND_LEAD = 200
+
+
 def _web_fetch(args: dict[str, Any], ctx: ToolContext) -> str:
+    """Fetch a URL as text, with a way to reach the part that was asked for.
+
+    A long page used to come back truncated with no way to see the rest: asked to
+    summarize one section of PEP 8, the model got the first 16k characters, which
+    stopped short of it, and fell back to three `curl | python3 -c` pipelines — three
+    permission prompts, in ask mode, for a read-only summary. `find` jumps to a
+    heading and `start_char` pages through, so the whole document is reachable
+    through the tool.
+    """
     url = args["url"]
-    raw_max = args.get("max_chars")
-    res = _fetch_one(url, max_chars=int(raw_max) if raw_max else None)
+    res = _fetch_one(url)  # fetch whole, slice below: the tail must stay reachable
     if res["error"]:
         return f"Error fetching {url}: {res['error']}"
-    return ctx.truncate(f"URL: {url}\n\n{res['text']}")
+    text = res["text"] or ""
+    total = len(text)
+    raw_max = args.get("max_chars")
+    limit = max(500, int(raw_max) if raw_max else ctx.config.max_output_chars)
+
+    start = max(0, int(args.get("start_char") or 0))
+    note = ""
+    needle = (args.get("find") or "").strip()
+    if needle:
+        at = text.lower().find(needle.lower(), start)
+        if at == -1:
+            note = f"\n[{needle!r} does not appear in this page — showing from char {start}.]"
+        else:
+            start = max(0, at - _FIND_LEAD)
+    if start >= total and total:
+        return (
+            f"URL: {url}\n\nError: start_char {start} is past the end of this page "
+            f"({total} chars). Use a start_char between 0 and {total}."
+        )
+
+    body = text[start:start + limit]
+    end = start + len(body)
+    header = f"URL: {url}"
+    if start or end < total:
+        header += f"\n[chars {start}-{end} of {total}]"
+    footer = ""
+    if end < total:
+        footer = (
+            f"\n\n[{total - end} chars not shown. Call web_fetch again with "
+            f"start_char={end} for the next part, or find=\"<text>\" to jump "
+            "straight to a section.]"
+        )
+    return f"{header}{note}\n\n{body}{footer}"
 
 
 _PLAYWRIGHT_HINT = (
@@ -389,6 +434,8 @@ TOOLS = [
         name="web_fetch",
         description=(
             "Fetch a URL and return its readable text content (HTML is stripped to text). "
+            "Long pages come back in parts: use find to jump to a section by its heading "
+            "or wording, and start_char (from the note at the end of the output) to read on. "
             "Fast, but does NOT run JavaScript — if the page comes back near-empty or is an "
             "interactive search tool / single-page app, retry with browser_fetch."
         ),
@@ -396,6 +443,17 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "url": {"type": "string"},
+                "find": {
+                    "type": "string",
+                    "description": (
+                        "Show the page from the first occurrence of this text (case-"
+                        "insensitive) — the way to reach one section of a long document."
+                    ),
+                },
+                "start_char": {
+                    "type": "integer",
+                    "description": "Start this many characters into the page. Default 0.",
+                },
                 "max_chars": {
                     "type": "integer",
                     "description": "Optional cap on returned characters for this page.",

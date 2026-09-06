@@ -114,6 +114,7 @@ def _edit_notebook(args: dict[str, Any], ctx: ToolContext) -> str:
         result = f"Replaced cell {idx}."
 
     nb["cells"] = cells
+    ctx.snapshot(path)
     path.write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     return result
 

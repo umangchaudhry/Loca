@@ -252,9 +252,6 @@ class LlamaServerManager:
             if fits():
                 return spec, cost
 
-        if tier == default:
-            return spec, cost  # always-load bypass for the default tier
-
         # (a2) Still short: evict a non-default tier even if it was used recently.
         # Two large models often cannot co-reside at all on a memory-bound Mac, and a
         # reload (~15s) is a far better answer than failing the turn the user asked for.
@@ -269,6 +266,16 @@ class LlamaServerManager:
             self._evict_locked(t, s, reason=f"'{tier}' is needed and they do not co-fit")
             if fits():
                 return spec, cost
+
+        # The default tier loads whatever happens — it would load on first use
+        # anyway, and refusing it makes the session unusable. But it gets here only
+        # after every OTHER tier has been evicted: the bypass used to sit above
+        # (a2), so a resident small tier plus the default tier could both stay
+        # loaded far over the budget (/doctor showed ~17.5 GB + ~33.6 GB against a
+        # ~33.6 GB budget, both "ready"), which is exactly the thrash the arbiter
+        # exists to prevent.
+        if tier == default:
+            return spec, cost
 
         # (b) Shrink the incoming context to what actually fits.
         if fits():

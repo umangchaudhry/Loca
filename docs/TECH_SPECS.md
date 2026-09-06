@@ -56,6 +56,7 @@ localagent/
   mcp.py          MCP stdio client + tool/resource/prompt proxying
   hooks.py        lifecycle shell hooks
   session.py      save/resume conversations
+  checkpoints.py  per-turn file snapshots behind /undo
   mentions.py     @file / @image expansion
   background.py   background process manager
   reasoning.py    strip/stream <think> reasoning blocks
@@ -317,12 +318,46 @@ prompt; the full `SKILL.md` body is pulled in on demand when the model calls `lo
 
 ## Context management
 
-Each request sends a trailing window of recent messages (`context_messages`, default 40),
-never orphaning a tool result. When the conversation grows past `max_context_chars` (default
-~48k), Loca **summarizes** the older turns into a compact note via the cheap tier instead of
-dropping them, keeping the thread. `/compact` forces it; `/context` reports usage. Local
-reasoning models' `<think>…</think>` blocks are shown (dimmed) while streaming but kept out of
-the stored conversation.
+Each request sends the system prompt plus a trailing window of the conversation, never
+orphaning a tool result. **The window is chosen once per turn and then held**, because
+llama.cpp reuses its prompt cache only while a request's prefix is byte-identical to the
+previous one: a window that slides between steps costs a full re-prefill of the whole
+prompt every step (30-50s at 15k+ tokens on a 30B model). So it moves at turn boundaries,
+and when it must move it moves with headroom (`WINDOW_REFILL`) rather than by one message.
+The window is bounded by characters — 85% of the model's real context window, or
+`max_context_chars` when the window size isn't known. `context_messages` is an optional
+message-count cap, **off by default** and applied only at turn boundaries when set.
+
+The current turn's user message is pinned inside the window, so a long turn can never lose
+the statement of what it is doing. Inside a turn, room is reclaimed without moving the
+window: the oldest tool results in it are stubbed out (recoverable — the model can re-run
+the tool), then old images, and only then does the main agent **summarize** older turns into
+a compact note via the cheap tier instead of dropping them. `/compact` forces it; `/context`
+reports usage. Local reasoning models' `<think>…</think>` blocks are kept out of the stored
+conversation, and shown (dimmed) while streaming when `show_reasoning` is on — it is off by
+default, and **Ctrl-O** toggles it mid-session.
+
+---
+
+## Undo
+
+Every turn that changes a file opens a checkpoint (`checkpoints.py`). The file tools
+copy a path's previous contents aside **before** their first change to it, once per
+turn, so a checkpoint holds the tree as the turn began. `/undo` puts it back; `/undo
+<turn>` rewinds further, applying checkpoints newest-first, because restoring one turn
+in isolation would leave later edits in place and produce a tree that never existed.
+
+Snapshots are byte copies, so binary files survive; they live under
+`~/.loca/sessions/p-<hash>/checkpoints/`, outside the workspace, so they never appear
+in `git status` or in the agent's own searches. `checkpoint_keep` (default 10) bounds
+how many turns stay undoable and `checkpoint_max_mb` (default 64) skips anything
+larger, naming what it skipped rather than failing quietly.
+
+After an undo the conversation is left intact — the model needs to know what it did —
+but it is told the changes are gone, and the restored files leave the read-before-edit
+set so they must be read again before the next edit. **`run_shell` is not tracked**:
+`sed -i`, a redirect or a build step can write anything, and `/undo` says so instead
+of implying coverage it does not have.
 
 ---
 
