@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 import time
 from collections import deque
@@ -30,14 +31,14 @@ HELP = """\
 [bold]Commands[/bold]
   /help            Show this help
   /init            Download + configure models for this machine (by RAM)
-  /mode [m]        Set permission mode: ask | allowlist | auto (no arg = picker)
-  /plan [on|off]   Toggle read-only plan mode
-  /effort [level]  Set effort: low | medium | high | max (no arg = picker)
-  /route [m]       Set routing mode: manual | auto (no arg = picker)
-  /tier [name]     Set the default model tier (no arg = picker)
+  /mode \\[m]        Set permission mode: ask | allowlist | auto (no arg = picker)
+  /plan \\[on|off]   Toggle read-only plan mode
+  /effort \\[level]  Set effort: low | medium | high | max (no arg = picker)
+  /route \\[m]       Set routing mode: manual | auto (no arg = picker)
+  /tier \\[name]     Set the default model tier (no arg = picker)
   /models          List model tiers and what the server currently has loaded
-  /model [name]    Set the model id of the current default tier
-  /skills          List installed skills (run one with /<skill-name> [args])
+  /model \\[name]    Set the model id of the current default tier
+  /skills          List installed skills (run one with /<skill-name> \\[args])
   /tools           List enabled tools
   /memory          Show the persistent project memory file
   /commands        List user-defined slash commands (.loca/commands/*.md)
@@ -48,8 +49,8 @@ HELP = """\
   /todos           Show the current task checklist
   /compact         Summarize older turns to free up context now
   /context, /cost  Show context-window usage and token estimates
-  /save [name]     Save the conversation
-  /resume [name]   Resume a saved conversation (no name = list)
+  /save \\[name]     Save the conversation
+  /resume \\[name]   Resume a saved conversation (no name = list)
   /sessions        List saved conversations
   /clear           Clear the conversation (reloads skills + memory)
   /exit, /quit     Quit
@@ -65,9 +66,17 @@ HELP = """\
 
 [bold]Skills vs. commands[/bold]
   Skills      Task instructions in <name>/SKILL.md, discovered from .loca/skills
-              (and .claude/skills). Run with /<skill-name> [args], or just describe
+              (and .claude/skills). Run with /<skill-name> \\[args], or just describe
               the task and Loca loads the matching skill on its own.
-  Commands    Prompt templates in .loca/commands/*.md. Run with /<command> [args].
+  Commands    Prompt templates in .loca/commands/*.md. Run with /<command> \\[args].
+
+[bold]Keys[/bold]
+  Shift+Tab        Cycle mode: ask → auto → plan
+  Esc              Interrupt the running turn (twice to force)
+  Ctrl-C           Cancel the turn; again to quit
+  Ctrl-O           Show/hide the model's thinking
+  Alt+Enter        New line without sending
+  @path            Attach a file (or an image) to your message
 
 You can also just ask in plain English, e.g. "use the small model" or
 "auto-pick models" — the agent will reconfigure itself.
@@ -215,8 +224,27 @@ def _pick(title: str, options: list[str], hints: dict[str, str], current: str) -
     return options[idx] if idx is not None else None
 
 
-def _slash(agent: Agent, line: str) -> bool:
-    """Handle a /command. Returns False to signal exit."""
+class PendingTurn:
+    """A slash command that needs a model turn.
+
+    `_slash` returns one instead of running the turn itself: a skill or custom
+    command is a turn like any other, and running it inline inside the command
+    handler skipped everything `_interactive` wraps a typed message in — the live
+    input area, Esc-to-interrupt, the status line, the completion bell, and the
+    per-turn autosave. A Ctrl-C during one had no handler at all and tore the
+    session down with a traceback.
+    """
+
+    def __init__(self, run):
+        self.run = run
+
+
+def _slash(agent: Agent, line: str) -> bool | PendingTurn:
+    """Handle a /command.
+
+    Returns False to signal exit, a :class:`PendingTurn` for a command that needs a
+    model turn (the caller runs it through the live-turn path), else True.
+    """
     parts = line.strip().split(maxsplit=1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -386,18 +414,41 @@ def _slash(agent: Agent, line: str) -> bool:
         name = cmd[1:]
         custom = agent.commands.get(name)
         if custom is not None:
-            agent.run_turn(custom.render(arg))
+            prompt = custom.render(arg)
+            return PendingTurn(lambda: agent.run_turn(prompt))
         elif agent.skills.get(name) is not None:
-            agent.run_skill(name, arg)
+            return PendingTurn(lambda: agent.run_skill(name, arg))
         elif name in agent.mcp.prompt_names():
             rendered = agent.mcp.render_prompt(name, _mcp_prompt_args(agent.mcp, name, arg))
             if rendered:
-                agent.run_turn(rendered)
-            else:
-                console.print(f"[red]MCP prompt '{safe(name)}' returned nothing.[/red]")
+                return PendingTurn(lambda: agent.run_turn(rendered))
+            console.print(f"[red]MCP prompt '{safe(name)}' returned nothing.[/red]")
         else:
             console.print(f"[red]Unknown command: {safe(cmd)}[/red] (try /help)")
     return True
+
+
+def _install_signal_handlers() -> None:
+    """Unwind on SIGHUP/SIGTERM so the cleanup in :func:`main` actually runs.
+
+    Python's default handling for a hangup kills the process outright, skipping
+    ``finally`` blocks and ``atexit``: closing the terminal on a session left a
+    20+GB llama-server resident (the next launch reaps it, but the memory is gone
+    until then). Raising SystemExit instead lets the normal exit path stop the
+    servers, the MCP clients and the background processes.
+    """
+
+    def _bail(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGHUP", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue  # not on this platform (Windows has no SIGHUP)
+        try:
+            signal.signal(sig, _bail)
+        except (ValueError, OSError):
+            pass  # not the main thread: leave the default behaviour alone
 
 
 def _mcp_prompt_args(manager, name: str, arg: str) -> dict:
@@ -440,13 +491,17 @@ def _interactive(agent: Agent) -> None:
                 continue
         if not line.strip():
             continue
+
+        run: "callable | None" = None
         if line.strip().startswith("/"):
-            if not _slash(agent, line):
+            outcome = _slash(agent, line)
+            if outcome is False:
                 console.print("[dim]Bye.[/dim]")
                 return
-            continue
-        turn_started = time.monotonic()
-        try:
+            if not isinstance(outcome, PendingTurn):
+                continue
+            run = outcome.run  # a skill / custom command / MCP prompt: a turn
+        else:
             # A collapsed paste is a placeholder in the input line; the model gets the
             # real text.
             line = repl.expand_pastes(session, line)
@@ -457,10 +512,14 @@ def _interactive(agent: Agent) -> None:
                 )
                 console.print(f"[dim](attached: {safe(names)})[/dim]")
                 agent.note_seen_paths(attached)  # attached files count as read
+            run = lambda: agent.run_turn(content)  # noqa: E731 - one-line thunk
+
+        turn_started = time.monotonic()
+        try:
             # Run the turn with the input area kept live: typing queues the next
             # message, Shift+Tab changes mode, Esc interrupts, Ctrl-C quits.
             turn = repl.run_turn_live(
-                session, lambda: agent.run_turn(content), console,
+                session, run, console,
                 on_cancel=agent.request_cancel,  # stops sub-agents, not just the turn
             )
             if turn is not None:
@@ -483,6 +542,7 @@ def _interactive(agent: Agent) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    _install_signal_handlers()
 
     if args.init:
         from . import setup
@@ -603,6 +663,12 @@ def main(argv: list[str] | None = None) -> int:
             console.print(f"[yellow]{setup_hint}[/yellow]")
         _interactive(agent)
         return 0
+    except KeyboardInterrupt:
+        # Every turn path handles Esc/Ctrl-C itself, but a Ctrl-C landing anywhere
+        # else (a slash command's own work, a permission prompt, model loading) used
+        # to escape main() as a traceback and take the session with it.
+        console.print("\n[dim]Bye.[/dim]")
+        return 130
     finally:
         # Cancel first: otherwise worker threads grind through connection-refused
         # retries against servers this block is about to kill, and exit hangs.
