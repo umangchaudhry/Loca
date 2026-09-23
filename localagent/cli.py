@@ -25,7 +25,7 @@ console = Console()
 BANNER = """[bold]Loca[/bold] [dim]v{ver}[/dim] — local AI coding agent
 {model_line}
 Workspace: [dim]{ws}[/dim]
-Type a request, or [bold]/[/bold] for commands. [dim]Shift+Tab cycles mode · Esc interrupts · Ctrl-C quits.[/dim]"""
+Type a request, or [bold]/[/bold] for commands. [dim]Shift+Tab cycles mode · Ctrl-S sends mid-turn · Esc interrupts · Ctrl-C quits.[/dim]"""
 
 HELP = """\
 [bold]Commands[/bold]
@@ -537,9 +537,7 @@ def _interactive(agent: Agent) -> None:
             line = repl.expand_pastes(session, line)
             content, attached = build_turn_content(line, agent.workspace)
             if attached:
-                names = ", ".join(
-                    f"{a.token} (truncated)" if a.partial else a.token for a in attached
-                )
+                names = ", ".join(a.describe() for a in attached)
                 console.print(f"[dim](attached: {safe(names)})[/dim]")
                 agent.note_seen_paths(attached)  # attached files count as read
             run = lambda: agent.run_turn(content)  # noqa: E731 - one-line thunk
@@ -551,6 +549,7 @@ def _interactive(agent: Agent) -> None:
             turn = repl.run_turn_live(
                 session, run, console,
                 on_cancel=agent.request_cancel,  # stops sub-agents, not just the turn
+                on_steer=agent.steer,  # ctrl-s: hand a message to the running turn
             )
             if turn is not None:
                 pending.extend(turn.queued)

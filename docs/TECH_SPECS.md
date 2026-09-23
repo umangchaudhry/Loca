@@ -238,7 +238,9 @@ approve.
 ## Reading files, grounding & output
 
 - **Multimodal `read_file`** (`tools/files.py`): a text file returns line-numbered content; a
-  PDF is run through `pypdf` (optional dep) and returned as page-by-page text; an image is
+  PDF is run through `pypdf` (optional dep, via `pdftext.py` — `@`-mentioned PDFs take the
+  same path, so the model never has to shell out for one) and returned as page-by-page text,
+  windowed by `start_line`/`end_line` like any other file; an image is
   base64-loaded and folded into the conversation as a follow-up user turn so a vision model
   can see it — auto-routing to `vision_tier` when the active model can't view images, or
   saying so plainly when none is configured. The image is drained into the messages *after*

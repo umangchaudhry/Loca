@@ -10,7 +10,11 @@ Three ways the old code lied to itself:
   counted as read, so an overwrite clobbered their work from a stale picture.
 """
 
-from localagent.mentions import build_turn_content
+import sys
+
+import pytest
+
+from localagent.mentions import Attachment, build_turn_content
 
 
 def test_append_preserves_bytes_it_did_not_write(make_agent, tmp_path):
@@ -166,3 +170,62 @@ def test_note_seen_paths_still_accepts_plain_strings(make_agent, tmp_path):
     assert "Edited" in agent.registry.execute(
         "edit_file", {"path": "m.py", "old_string": "v = 1", "new_string": "v = 2"}
     )
+
+
+def test_a_quoted_mention_attaches_a_path_with_spaces(tmp_path):
+    """A bare @token ends at the first space, so a path with one in it could not
+    be mentioned at all. Quoting it — @"My Notes/todo.md" — is the way in."""
+    from localagent.mentions import build_turn_content
+
+    folder = tmp_path / "My Notes"
+    folder.mkdir()
+    (folder / "todo.md").write_text("- ship it\n", encoding="utf-8")
+
+    content, attached = build_turn_content('summarise @"My Notes/todo.md" please', tmp_path)
+    assert [a.token for a in attached] == ["My Notes/todo.md"]
+    assert "- ship it" in content
+
+    # unquoted, the token is just "My" — no file, nothing attached, text untouched
+    text = "see @My Notes/todo.md."
+    assert build_turn_content(text, tmp_path) == (text, [])
+
+
+def test_a_pdf_mention_inlines_its_text_instead_of_a_shell_hint(make_agent, make_pdf, tmp_path):
+    """A PDF has NUL bytes, so it fell into the "binary — use run_shell (file/xxd/strings)"
+    branch. The model dutifully tried `pdftotext` and `strings`, ate two permission
+    prompts and gave up — while read_file could extract the text all along."""
+    pytest.importorskip("pypdf")
+    (tmp_path / "idea.pdf").write_bytes(make_pdf("Hello PDF"))
+    agent = make_agent()
+
+    content, attached = build_turn_content("how feasible is @idea.pdf", tmp_path)
+
+    assert "Hello PDF" in content
+    assert "run_shell" not in content and "strings" not in content
+    assert [(a.kind, a.partial) for a in attached] == [("pdf", True)]
+    assert attached[0].describe() == "idea.pdf (pdf text)"
+
+    # Extracted text is not the file's bytes: still no licence to overwrite it.
+    agent.note_seen_paths(attached)
+    assert "Blocked" in agent.registry.execute("write_file", {"path": "idea.pdf", "content": "x"})
+
+
+def test_a_pdf_mention_without_a_library_says_how_to_get_one(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.setitem(sys.modules, "PyPDF2", None)
+    (tmp_path / "idea.pdf").write_bytes(b"%PDF-1.4\x00 not-a-real-pdf")
+
+    content, attached = build_turn_content("read @idea.pdf", tmp_path)
+
+    assert "pip install pypdf" in content
+    assert "run_shell" not in content
+    assert attached[0].kind == "pdf" and attached[0].partial
+
+
+def test_attachment_labels_say_what_the_model_got():
+    assert Attachment("a.py").describe() == "a.py"
+    assert Attachment("a.py", cut=True).describe() == "a.py (truncated)"
+    assert Attachment("a.pdf", "pdf").describe() == "a.pdf (pdf text)"
+    assert Attachment("a.pdf", "pdf", cut=True).describe() == "a.pdf (pdf text, truncated)"
+    assert Attachment("a.png", "image").describe() == "a.png (image)"
+    assert Attachment("a.bin", "binary").describe() == "a.bin (binary, not inlined)"

@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<!-- The per-run API token, served only with this page. A meta tag rather than an
+     inline script so the page's own Content-Security-Policy can stay strict. -->
+<meta name="loca-token" content="__LOCA_TOKEN__">
+<title>Loca</title>
+<link rel="stylesheet" href="/static/app.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230e141e'/><path d='M8 10l5 6-5 6' stroke='%234ee2c2' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/><path d='M17 22h7' stroke='%23a78bfa' stroke-width='2.5' stroke-linecap='round'/></svg>">
+</head>
+<body data-mode="boot">
+
+<div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+
+<div class="app" id="app" data-side="on" data-rail="on">
+
+  <header class="topbar">
+    <button class="ghost icon" id="sideBtn" title="Projects (⌘B)" aria-label="Toggle projects">▤</button>
+    <button class="brand" id="homeBtn" title="Back to the welcome screen">
+      <span class="glyph">◆</span>LOCA
+    </button>
+    <button class="chip" id="wsChip" title="Switch folder (⌘O)">
+      <span class="ico">▸</span><span id="workspace">no folder</span>
+    </button>
+    <button class="chip" id="modelChip" title="Model settings">
+      <span class="dot" id="modelDot" data-state="cold"></span><span id="modelName">—</span>
+    </button>
+    <div class="spacer"></div>
+    <button class="chip" id="settingsBtn" title="Settings (⌘,)"><span id="settingsLabel">—</span> ⚙</button>
+    <button class="ghost icon" id="railBtn" title="Mission control (⌘J)" aria-label="Toggle panel">▥</button>
+  </header>
+
+  <!-- ══ left: projects ══════════════════════════════════════════════ -->
+  <aside class="side" id="side" aria-label="Chats and projects">
+    <div class="sect">
+      <h2>Chats</h2>
+      <button class="sideaction" id="newChat" title="Start a new chat">
+        <span class="ico">＋</span>New chat
+      </button>
+      <div id="chatList"><div class="empty">no chats yet</div></div>
+    </div>
+    <div class="sect">
+      <h2>Projects</h2>
+      <button class="sideaction" id="browseBtn" title="Open a folder (⌘O)">
+        <span class="ico">⌕</span>Open a folder…
+      </button>
+      <div id="projectList"><div class="empty">nothing yet</div></div>
+    </div>
+  </aside>
+
+  <!-- ══ middle: the transcript ══════════════════════════════════════ -->
+  <section class="stream" id="stream" aria-live="polite" aria-label="Conversation"></section>
+
+  <!-- ══ right: mission control ══════════════════════════════════════ -->
+  <aside class="rail" id="rail" aria-label="Mission control">
+    <div class="sect">
+      <h2>Status</h2>
+      <div class="kv"><span>state</span><b id="sPhase">idle</b></div>
+      <div class="kv"><span>elapsed</span><b id="sElapsed">—</b></div>
+      <div class="kv"><span>throughput</span><b id="sRate">—</b></div>
+      <div class="kv"><span>queued</span><b id="sQueued">0</b></div>
+    </div>
+
+    <details class="sect drill" id="ctxSect" open>
+      <summary><h2>Context <span class="more" id="ctxPct">0%</span></h2></summary>
+      <div class="gauge" id="ctxGauge"></div>
+      <div class="kv"><span>used</span><b id="ctxChars">0 chars</b></div>
+      <div class="kv"><span>requests</span><b id="sReq">0</b></div>
+      <div class="kv"><span>messages</span><b id="sMsgs">0</b></div>
+      <button class="mini wide" id="ctxDetail">/context — full breakdown</button>
+    </details>
+
+    <details class="sect drill" id="memSect">
+      <summary><h2>Memory <span class="more" id="memMore">—</span></h2></summary>
+      <div class="gauge" id="memGauge"></div>
+      <div class="kv"><span>machine</span><b id="memTotal">—</b></div>
+      <div class="kv"><span>gpu budget</span><b id="memBudget">—</b></div>
+      <div id="memServers"><div class="empty">no model server</div></div>
+      <button class="mini wide" id="memDetail">/doctor — server diagnostics</button>
+    </details>
+
+    <details class="sect drill" id="modelSect" open>
+      <summary><h2>Models <span class="more" id="modelMore">—</span></h2></summary>
+      <div id="tiers"><div class="empty">—</div></div>
+      <button class="mini wide" id="manageModels">manage models — add, assign</button>
+    </details>
+
+    <details class="sect drill" id="agentSect">
+      <summary><h2>Agents <span class="more" id="agentMore">1</span></h2></summary>
+      <div id="lanes"><div class="empty">just the main agent</div></div>
+    </details>
+
+    <details class="sect drill" id="instrSect">
+      <summary><h2>Instructions <span class="more" id="instrMore">—</span></h2></summary>
+      <div id="instrLayers"></div>
+      <div class="hintline">standing rules Loca follows every session</div>
+    </details>
+
+    <details class="sect drill" id="todoSect" open>
+      <summary><h2>Todo <span class="more" id="todoMore">0</span></h2></summary>
+      <div id="todos"><div class="empty">nothing tracked</div></div>
+    </details>
+
+    <details class="sect drill" id="fileSect">
+      <summary><h2>Files <span class="more" id="fileMore">0</span></h2></summary>
+      <div id="files"><div class="empty">none yet</div></div>
+    </details>
+
+    <details class="sect drill" id="actSect" open>
+      <summary><h2>Activity <span class="more" id="actMore">0</span></h2></summary>
+      <div id="activity"><div class="empty">idle</div></div>
+    </details>
+  </aside>
+
+  <!-- ══ bottom: the prompt ══════════════════════════════════════════ -->
+  <footer class="composer">
+    <div class="palette" id="palette" hidden role="listbox" aria-label="Completions"></div>
+    <div class="attachrow" id="attachRow" hidden aria-label="Attached files"></div>
+    <div class="inputrow">
+      <span class="caret">›</span>
+      <textarea id="input" rows="1" placeholder="Ask anything · / commands · @ attach a file…"
+                autocomplete="off" spellcheck="false" autofocus></textarea>
+      <button class="attach" id="attachBtn" type="button"
+              title="Attach a file — or type @ in the message"><span class="at">@</span>attach</button>
+    </div>
+    <div class="statusbar">
+      <span class="seg" title="Context window used">ctx
+        <span class="meter"><span id="ctxBar" style="width:0%"></span></span>
+        <span id="ctxMini">0%</span>
+      </span>
+      <button class="seg tap" data-cycle="mode">mode <b id="sMode">—</b></button>
+      <button class="seg tap" data-cycle="effort">effort <b id="sEffort">—</b></button>
+      <span class="seg live" id="live"></span>
+      <span class="hint"><kbd>↵</kbd> send · <kbd>⌘S</kbd> send mid-turn · <kbd>/</kbd> commands · <kbd>@</kbd> attach · <kbd>esc</kbd> interrupt · <kbd>⌘J</kbd> panel</span>
+    </div>
+  </footer>
+</div>
+
+<!-- ══ overlays ══════════════════════════════════════════════════════ -->
+<div class="modalwrap" id="modalWrap" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <header id="modalTitle">Loca is asking</header>
+    <div class="ctx" id="modalCtx"></div>
+    <div class="opts" id="modalOpts"></div>
+    <div class="foot" id="modalFoot">↑↓ or 1-9 to choose · ↵ confirm · esc cancel</div>
+  </div>
+</div>
+
+<div class="modalwrap" id="pickWrap" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="pickTitle">
+    <header id="pickTitle">Choose a folder</header>
+    <div class="pickbar">
+      <input type="text" id="pickPath" spellcheck="false" autocomplete="off" aria-label="Path">
+      <button class="ghost" id="pickUp" title="Parent folder">↑</button>
+    </div>
+    <div class="roots" id="pickRoots"></div>
+    <div class="dirs" id="pickDirs"></div>
+    <div class="foot pickfoot">
+      <span id="pickHint">double-click to enter a folder</span>
+      <span class="spacer"></span>
+      <button class="ghost" id="pickCancel">cancel</button>
+      <button class="ghost primary" id="pickOpen">open this folder</button>
+    </div>
+  </div>
+</div>
+
+<div class="modalwrap" id="modelsWrap" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="modelsTitle">
+    <header id="modelsTitle">Models</header>
+    <div class="ctx" id="modelsExplain"></div>
+    <div class="modelbody">
+      <h3>Installed <span id="modelsDir"></span></h3>
+      <div id="modelsInstalled"></div>
+      <div class="autoline" id="modelsAuto"></div>
+
+      <h3>Add a model</h3>
+      <div class="pickbar">
+        <input type="text" id="repoInput" spellcheck="false" autocomplete="off"
+               placeholder="paste a Hugging Face repo — unsloth/Qwen3-8B-GGUF — or its URL"
+               aria-label="Hugging Face repo">
+        <button class="ghost" id="repoFind">find</button>
+      </div>
+      <div class="hintline">
+        <a id="hubLink" href="#" target="_blank" rel="noopener noreferrer">browse GGUF models on Hugging Face ↗</a>
+      </div>
+      <div id="repoFiles"></div>
+
+      <h3>Suggested for this machine <span id="ramNote"></span></h3>
+      <div id="modelsCurated"></div>
+    </div>
+    <div class="foot" id="modelsFoot">
+      <span id="dlLine">nothing downloading</span>
+      <span class="spacer"></span>
+      <button class="ghost" id="modelsClose">close</button>
+    </div>
+  </div>
+</div>
+
+<div class="modalwrap" id="instrWrap" hidden>
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="instrTitle">
+    <header id="instrTitle">Instructions</header>
+    <div class="tabs" id="instrTabs"></div>
+    <div class="ctx" id="instrHelp"></div>
+    <textarea id="instrText" spellcheck="false" aria-label="Instructions"></textarea>
+    <div class="foot">
+      <span id="instrPath"></span>
+      <span class="spacer"></span>
+      <button class="ghost" id="instrCancel">close</button>
+      <button class="ghost primary" id="instrSave">save</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheetwrap" id="settingsWrap" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-label="Settings">
+    <header>Settings <button class="ghost icon" id="settingsClose">✕</button></header>
+    <div class="sheetbody" id="settingsBody"></div>
+    <div class="foot">
+      <span id="settingsFoot">applies now and to new sessions</span>
+      <span class="spacer"></span>
+      <button class="ghost primary" id="settingsApply">apply</button>
+    </div>
+    <div class="foot quitrow">
+      <span>stop the local server and unload the models</span>
+      <span class="spacer"></span>
+      <button class="ghost danger" id="quitBtn">quit Loca</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

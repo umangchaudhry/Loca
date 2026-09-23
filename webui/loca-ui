@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Launch the Loca web UI from anywhere; the agent's workspace stays the folder
+# you ran this in, exactly as `loca` behaves.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+py="$root/.venv/bin/python"
+[ -x "$py" ] || py="$(command -v python3)"
+exec env PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}" "$py" -m webui "$@"

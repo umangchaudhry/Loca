@@ -13,34 +13,6 @@ from localagent.config import ModelSpec
 _PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32  # enough bytes; content isn't validated
 
 
-def _make_pdf(text: str) -> bytes:
-    """Build a minimal valid single-page PDF with one line of extractable text,
-    computing byte-accurate xref offsets. Avoids needing a PDF-authoring library."""
-    objs = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
-    ]
-    stream = b"BT /F1 24 Tf 72 700 Td (" + text.encode("latin-1") + b") Tj ET"
-    objs.append(b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream")
-    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-
-    out = bytearray(b"%PDF-1.4\n")
-    offsets = []
-    for i, body in enumerate(objs, start=1):
-        offsets.append(len(out))
-        out += str(i).encode() + b" 0 obj\n" + body + b"\nendobj\n"
-    xref_pos = len(out)
-    n = len(objs) + 1
-    out += b"xref\n0 " + str(n).encode() + b"\n0000000000 65535 f \n"
-    for off in offsets:
-        out += ("%010d 00000 n \n" % off).encode()
-    out += b"trailer\n<< /Size " + str(n).encode() + b" /Root 1 0 R >>\nstartxref\n"
-    out += str(xref_pos).encode() + b"\n%%EOF"
-    return bytes(out)
-
-
 def _tc(name, args):
     return types.SimpleNamespace(
         id="c1", type="function",
@@ -107,9 +79,26 @@ def test_pdf_without_a_library_degrades_gracefully(make_agent, tmp_path, monkeyp
     assert "pip install pypdf" in res
 
 
-def test_pdf_text_is_extracted_when_a_library_is_present(make_agent, tmp_path):
+def test_pdf_text_is_extracted_when_a_library_is_present(make_agent, make_pdf, tmp_path):
     pytest.importorskip("pypdf")  # skip cleanly if the optional dep isn't installed
-    (tmp_path / "doc.pdf").write_bytes(_make_pdf("Hello PDF"))
+    (tmp_path / "doc.pdf").write_bytes(make_pdf("Hello PDF"))
     res = make_agent().registry.execute("read_file", {"path": "doc.pdf"})
     assert "Hello PDF" in res
     assert "page 1" in res.lower()
+
+
+def test_read_file_advertises_pdfs_so_the_model_does_not_shell_out():
+    """The description said "Read a UTF-8 text file", so handed a PDF the model reached
+    for `pdftotext` (not installed) and `strings` instead of the tool that could read it."""
+    from localagent.tools.files import TOOLS
+
+    desc = next(t.description for t in TOOLS if t.name == "read_file")
+    assert "pdf" in desc.lower()
+
+
+def test_a_pdf_can_be_paged_through_by_line(make_agent, make_pdf, tmp_path):
+    pytest.importorskip("pypdf")
+    (tmp_path / "doc.pdf").write_bytes(make_pdf("Hello PDF"))
+    res = make_agent().registry.execute("read_file", {"path": "doc.pdf", "end_line": 1})
+    assert "page(s)" in res and "Hello PDF" not in res  # header only
+    assert "call read_file again with start_line" in res

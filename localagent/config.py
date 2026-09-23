@@ -424,6 +424,29 @@ def _spec_from_local(lm, kv_cache_type: str = "q8_0", reserve_bytes: int = 0) ->
     )
 
 
+def _pinned_tiers(found: list) -> dict:
+    """Discovered models the user has pinned to a tier, by path then by name."""
+    try:
+        from .settings import load_model_tiers
+    except Exception:
+        return {}
+    wanted = load_model_tiers()
+    if not wanted:
+        return {}
+    by_path = {str(Path(m.path).expanduser().resolve()): m for m in found}
+    by_name = {m.name: m for m in found}
+    out = {}
+    for tier, gguf in wanted.items():
+        try:
+            key = str(Path(gguf).expanduser().resolve())
+        except OSError:
+            key = str(gguf)
+        model = by_path.get(key) or by_name.get(Path(gguf).stem)
+        if model is not None:
+            out[tier] = model
+    return out
+
+
 def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[str, ModelSpec]:
     """Turn GGUFs in the models directory into tiers (empty dict if none found).
 
@@ -436,9 +459,13 @@ def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[s
     found = discover(models_dir)
     if not found:
         return {}
-    if len(found) == 1:
-        return {"default": _spec_from_local(found[0], kv_cache_type)}
-    small, large = found[0], found[-1]
+    # Loca picks by size — smallest for the fast tier, biggest for the strong one
+    # — unless the user has said otherwise (settings.toml [models]).
+    pinned = _pinned_tiers(found)
+    small = pinned.get("small") or found[0]
+    large = pinned.get("large") or found[-1]
+    if len(found) == 1 or small is large:
+        return {"default": _spec_from_local(small, kv_cache_type)}
     # Prefer sizing both tiers so they can be resident TOGETHER: the small tier serves
     # auto-routing, low-effort turns and compaction summaries, and a tier sized as if
     # it owned the machine forces the other to be evicted every time it is needed.
