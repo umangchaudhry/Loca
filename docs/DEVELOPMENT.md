@@ -150,10 +150,32 @@ Residual caveats on work already shipped:
 - **Image reading** needs a configured vision model (`mmproj` or `vision_tier`); otherwise
   `read_file` reports the image can't be viewed rather than loading it.
 - **Streaming + leaked tool calls** show raw markup briefly before recovery (cosmetic).
-- **`auto_ctx`** KV-per-token cost is a conservative heuristic keyed off the cache type
-  (`kv_bytes_per_token`), not read from GGUF metadata. The default `kv_cache_type = "q8_0"`
-  (+ `flash_attn` auto) roughly doubles the context that fits vs f16; revisit if a model's KV
-  is unusually large, or set `kv_cache_type = "f16"` for maximum cache fidelity.
+- **`auto_ctx`** prices the KV cache from the GGUF header's real geometry
+  (`hardware.kv_bytes_per_token_from_meta`), counting only the layers that hold a cache which
+  grows with the context (`hardware.attention_layer_mask`, mirroring llama.cpp b9770):
+  - **Hybrid recurrent models** (Qwen3.5/3.6, Qwen3-Next) list their recurrent layers in
+    `attention.recurrent_layers` or declare `full_attention_interval` — layer `i` is
+    attention only when `(i+1) % interval == 0`. Qwen3.6-35B therefore caches on 10 of its
+    40 layers (10,880 B/token at q8_0, not 43,520). llama.cpp defaults that interval to 4
+    for those architectures, and so does `_HYBRID_DEFAULT_INTERVAL` when the key is absent.
+  - **Sliding-window models** (gpt-oss, Gemma) cache the window, not the context, on their
+    windowed layers. The period is read from `attention.sliding_window_pattern` when the
+    header carries it; otherwise `_SWA_PATTERN_BY_ARCH` supplies llama.cpp's per-arch default
+    (gpt-oss 2, gemma2 2, gemma3 6, gemma3n 5, cohere2 4), with `_SWA_DENSE_FIRST` for the
+    architectures whose full layers sit at `i % n == 0` instead. An unlisted sliding-window
+    architecture is priced at full length on every layer — an overestimate, the safe
+    direction. `_KV_LAYERS_FROM_START` additionally caps gemma3n to its first 20 layers.
+  - **`--swa-full`** (via `llama_server_args`, a tier's `server_args`, or `LLAMA_ARG_SWA_FULL`)
+    makes llama.cpp allocate those windowed layers at full context after all, roughly doubling
+    a gpt-oss model's cost. `hardware.swa_full_requested` detects it and every sizing path
+    passes the result through, because this is the one direction that could over-commit memory.
+
+  The fixed per-sequence recurrent/SWA state rides inside the 3 GB compute-buffer margin.
+  Unreadable headers fall back to the flat `kv_bytes_per_token` heuristic. The default
+  `kv_cache_type = "q8_0"` (+ `flash_attn` auto) roughly halves the per-token cost vs f16.
+  Still unmodelled (both overestimates, so they only cost context): NextN/MTP layers on a
+  Qwen3.5/3.6 GGUF that declares `nextn_predict_layers`, and gemma2 headers that omit
+  `attention.sliding_window` entirely.
 - **`browser_fetch`** needs the optional `playwright` extra plus a one-time
   `python -m playwright install chromium`; without it the tool returns an install hint.
 - **Keyed web search** (Tavily/Brave/SerpAPI) needs an API key in config or env; with none

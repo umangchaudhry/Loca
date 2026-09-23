@@ -301,7 +301,9 @@ def _coerce_models(raw: Any) -> dict[str, ModelSpec]:
     return out
 
 
-def _apply_auto_ctx(models: dict[str, ModelSpec], kv_cache_type: str) -> None:
+def _apply_auto_ctx(
+    models: dict[str, ModelSpec], kv_cache_type: str, swa_full: bool = False
+) -> None:
     """Give every managed (gguf) tier with no explicit ``ctx`` a real one.
 
     Without ``-c``, llama-server runs at its own 4096-token default while Loca's
@@ -318,7 +320,7 @@ def _apply_auto_ctx(models: dict[str, ModelSpec], kv_cache_type: str) -> None:
         path = Path(spec.gguf).expanduser()
         if not path.is_file():
             continue  # missing file fails later with a clearer error
-        bpt, native = model_kv_profile(path, kv_cache_type)
+        bpt, native = model_kv_profile(path, kv_cache_type, swa_full)
         spec.ctx = auto_ctx(path.stat().st_size, bytes_per_token=bpt, native_max=native)
 
 
@@ -360,6 +362,8 @@ def _apply_env(data: dict[str, Any]) -> dict[str, Any]:
 
 def load_config(extra: dict[str, Any] | None = None) -> Config:
     """Load configuration from all sources and return a validated Config."""
+    from .hardware import swa_full_requested
+
     data: dict[str, Any] = {}
     data.update(_load_toml(USER_CONFIG_PATH))
     data.update(_load_toml(Path.cwd() / PROJECT_CONFIG_NAME))
@@ -371,14 +375,20 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
         data["models"] = _coerce_models(data["models"])
         # A hand-written gguf tier without `ctx` would get no -c flag at all
         # (llama-server's 4k default) while budgets assume far more: auto-size it.
-        _apply_auto_ctx(data["models"], data.get("kv_cache_type", "q8_0"))
+        _apply_auto_ctx(
+            data["models"],
+            data.get("kv_cache_type", "q8_0"),
+            swa_full_requested(data.get("llama_server_args") or ()),
+        )
 
     # Zero-config: if no tiers are explicitly defined, discover local GGUF files
     # in the models directory and build tiers from them (user drops files; Loca
     # picks them up). Explicit [models.*] config always wins over discovery.
     if not data.get("models"):
         discovered = _autodiscover_models(
-            data.get("models_dir") or "", data.get("kv_cache_type", "q8_0")
+            data.get("models_dir") or "",
+            data.get("kv_cache_type", "q8_0"),
+            swa_full_requested(data.get("llama_server_args") or ()),
         )
         if discovered:
             data["models"] = discovered
@@ -401,7 +411,9 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
     return Config(**filtered).normalized()
 
 
-def _spec_from_local(lm, kv_cache_type: str = "q8_0", reserve_bytes: int = 0) -> ModelSpec:
+def _spec_from_local(
+    lm, kv_cache_type: str = "q8_0", reserve_bytes: int = 0, swa_full: bool = False
+) -> ModelSpec:
     """Build a managed-llama-server ModelSpec from a discovered local model, with a
     context window auto-sized to fit this machine's memory. The KV-cache type matters:
     a quantized cache (the default) costs less memory per token, so more context fits.
@@ -409,7 +421,7 @@ def _spec_from_local(lm, kv_cache_type: str = "q8_0", reserve_bytes: int = 0) ->
     window and its real KV geometry prices it (else conservative heuristics)."""
     from .hardware import auto_ctx, model_kv_profile
 
-    bpt, native = model_kv_profile(lm.path, kv_cache_type)
+    bpt, native = model_kv_profile(lm.path, kv_cache_type, swa_full)
     prof = lm.profile()
     return ModelSpec(
         gguf=str(lm.path),
@@ -447,7 +459,9 @@ def _pinned_tiers(found: list) -> dict:
     return out
 
 
-def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[str, ModelSpec]:
+def _autodiscover_models(
+    models_dir: str, kv_cache_type: str = "q8_0", swa_full: bool = False
+) -> dict[str, ModelSpec]:
     """Turn GGUFs in the models directory into tiers (empty dict if none found).
 
     One model => a single "default" tier. Two or more => a "small" tier (the
@@ -465,7 +479,7 @@ def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[s
     small = pinned.get("small") or found[0]
     large = pinned.get("large") or found[-1]
     if len(found) == 1 or small is large:
-        return {"default": _spec_from_local(small, kv_cache_type)}
+        return {"default": _spec_from_local(small, kv_cache_type, swa_full=swa_full)}
     # Prefer sizing both tiers so they can be resident TOGETHER: the small tier serves
     # auto-routing, low-effort turns and compaction summaries, and a tier sized as if
     # it owned the machine forces the other to be evicted every time it is needed.
@@ -474,10 +488,10 @@ def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[s
     # much worse trade. So take it only when both tiers keep a usable context.
     joint = {
         "small": _spec_from_local(
-            small, kv_cache_type, reserve_bytes=large.size + _CO_RESIDENT_CACHE_RESERVE
+            small, kv_cache_type, large.size + _CO_RESIDENT_CACHE_RESERVE, swa_full
         ),
         "large": _spec_from_local(
-            large, kv_cache_type, reserve_bytes=small.size + _CO_RESIDENT_CACHE_RESERVE
+            large, kv_cache_type, small.size + _CO_RESIDENT_CACHE_RESERVE, swa_full
         ),
     }
     if all(spec.ctx >= _CO_RESIDENT_MIN_CTX for spec in joint.values()):
@@ -486,6 +500,6 @@ def _autodiscover_models(models_dir: str, kv_cache_type: str = "q8_0") -> dict[s
     # (servers.start) evicts an idle tier or shrinks the incoming one when both are
     # actually wanted at once.
     return {
-        "small": _spec_from_local(small, kv_cache_type),
-        "large": _spec_from_local(large, kv_cache_type),
+        "small": _spec_from_local(small, kv_cache_type, swa_full=swa_full),
+        "large": _spec_from_local(large, kv_cache_type, swa_full=swa_full),
     }

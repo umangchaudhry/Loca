@@ -84,10 +84,12 @@ def write_config(models_dir, ram_gb: int) -> Path:
     # throw away ~30-45% of the window the machine can really afford. When the
     # GGUF header is readable, the model's trained context and real KV geometry
     # replace the heuristics.
-    kv_cache_type = Config().kv_cache_type
+    _cfg = Config()
+    kv_cache_type = _cfg.kv_cache_type
+    swa_full = hardware.swa_full_requested(_cfg.llama_server_args)
 
     def _ctx_for(lm) -> int:
-        bpt, native = hardware.model_kv_profile(lm.path, kv_cache_type)
+        bpt, native = hardware.model_kv_profile(lm.path, kv_cache_type, swa_full)
         return hardware.auto_ctx(lm.size, bytes_per_token=bpt, native_max=native)
 
     default_model = dict(tiers).get(default_tier, tiers[-1][1])
