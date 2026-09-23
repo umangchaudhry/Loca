@@ -70,11 +70,18 @@ def test_a_cancelled_subagent_returns_its_partial_work(make_agent):
     agent.models._clients[agent.models.default_tier()] = Looping(delay=0.02)
     runner = _sub(agent)
 
-    def cancel_soon():
-        time.sleep(0.05)
+    def cancel_once_there_is_work_to_lose():
+        # Cancelling after a fixed sleep raced the sub-agent's first tool call:
+        # on a loaded CI runner the wait elapsed before list_dir had been
+        # recorded, and the assertion below then read as "partial work was
+        # thrown away" when in truth there was not yet any work. Wait for the
+        # work to exist, which is the precondition the test is really about.
+        deadline = time.monotonic() + 10
+        while not runner.activity and time.monotonic() < deadline:
+            time.sleep(0.005)
         agent.cancel.set()
 
-    threading.Thread(target=cancel_soon, daemon=True).start()
+    threading.Thread(target=cancel_once_there_is_work_to_lose, daemon=True).start()
     result = runner.run("keep going")
 
     assert result.startswith("[cancelled by the user]")
