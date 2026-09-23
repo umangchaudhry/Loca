@@ -75,7 +75,8 @@ prompt text it may ignore. Recent work applies that philosophy:
 - **Read-before-edit grounding** (`tools/files.py`, `ToolContext.seen_files`) — the model
   can't `edit_file`/overwrite a file it hasn't read this session, so it can't act on an
   imagined version of a file. `require_read_before_edit` toggles it.
-- **Multimodal `read_file`** — PDFs → text (`pypdf`), images → loaded for a vision model
+- **Multimodal `read_file`** — PDFs → text (`pypdf`, shared with `@`-mentions via
+  `pdftext.py`), images → loaded for a vision model
   (auto-routing to `vision_tier`). Lets the agent read specs/screenshots mid-task.
 - **Markdown rendering** (`render_markdown`) — answers render via `rich.markdown`.
 - **Built-in skills + named agents** (`localagent/builtins/`) — shipped in the package and

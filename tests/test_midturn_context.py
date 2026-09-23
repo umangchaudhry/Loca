@@ -6,6 +6,7 @@ shrinking the response cap. Now the oldest tool results are stubbed out between 
 then old images, and only then does the main agent compact.
 """
 
+import json
 from types import SimpleNamespace
 
 from localagent.agent import PRUNED_PREFIX, _window_chars
@@ -94,9 +95,16 @@ def test_transcript_stays_valid_through_pruning(make_agent):
 def test_under_extreme_pressure_only_the_newest_result_is_protected(make_agent):
     """The system prompt plus tool schemas are already several thousand tokens. When
     protecting four fat results would force a lossy compaction, pruning escalates
-    instead — a stub is recoverable, a summary is not."""
-    agent = make_agent(max_context_chars=26000, context_messages=1000)
+    instead — a stub is recoverable, a summary is not.
+
+    The budget is derived from the measured prompt + schema size so the test pins the
+    escalation, not the wording of every tool description: a fixed 26000 left ~20 chars
+    of slack and broke whenever a description was reworded."""
+    agent = make_agent(context_messages=1000)
     _add_big_tool(agent)
+    base = _window_chars([agent.main.messages[0]]) + len(json.dumps(agent.registry.schemas()))
+    # Room for one fat 2000-char result plus stubs and tool-call scaffolding — never two.
+    agent.config.max_context_chars = base + 4000
     client = BigToolClient(steps=6)
     agent.models._clients[agent.models.default_tier()] = client
 

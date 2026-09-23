@@ -145,3 +145,46 @@ def test_skill_catalog_caps_long_descriptions(tmp_path):
     assert len(desc) <= 121  # 120-char cap plus the ellipsis
     assert desc.endswith("…")
     assert not desc[:-1].endswith(" ")  # cut on a word boundary, no dangling space
+
+
+def test_memory_is_framed_as_rules_to_act_on(tmp_path, monkeypatch):
+    """The block was headed "Memory contents:" — notes, not instructions. A small
+    model read a "search the web before discussing AI" rule there and answered
+    from training data anyway. Sub-agents were already told memory is binding."""
+    import localagent.memory as memory
+
+    monkeypatch.setattr(memory, "USER_MEMORY", tmp_path / "no-global.md")
+    (tmp_path / "AGENTS.md").write_text("- Always search before discussing AI.\n")
+
+    prompt = _prompt(tmp_path)
+
+    assert "Memory contents:" not in prompt
+    head = prompt.index("Standing rules from memory")
+    assert "follow them like everything above" in prompt[head:]
+    assert "BEFORE answering" in prompt[head:]
+    assert prompt.index("Always search before discussing AI.") > head
+
+
+def test_web_guidance_names_the_tools_only_when_web_is_enabled(tmp_path, monkeypatch):
+    import localagent.memory as memory
+
+    monkeypatch.setattr(memory, "USER_MEMORY", tmp_path / "no-global.md")  # hermetic
+    (tmp_path / "AGENTS.md").write_text("- Search before discussing AI.\n")
+    on = build_system_prompt(
+        Config(workspace=str(tmp_path), enable_web=True),
+        SkillManager([BUILTIN_SKILLS]), tmp_path, ModelRegistry(Config(workspace=str(tmp_path))),
+    )
+    off = build_system_prompt(
+        Config(workspace=str(tmp_path), enable_web=False),
+        SkillManager([BUILTIN_SKILLS]), tmp_path, ModelRegistry(Config(workspace=str(tmp_path))),
+    )
+    assert "Web & currency:" in on and "call web_search FIRST" in on
+    assert "training data is stale" in on
+    assert "Web & currency:" not in off and "web_search" not in off
+
+
+def test_web_search_schema_says_when_it_is_mandatory():
+    from localagent.tools.web import TOOLS
+
+    desc = next(t.description for t in TOOLS if t.name == "web_search")
+    assert "FIRST" in desc and "training data" in desc

@@ -452,6 +452,8 @@ class AgentRunner:
                 if self._is_sub:
                     return self._partial("[cancelled by the user]")
                 raise KeyboardInterrupt
+            if not self._is_sub:
+                self._absorb_steering()
             self.steps_used += 1
             self._ensure_room(schema_chars)
             client = self.core.models.client(self.tier)
@@ -759,6 +761,11 @@ class AgentRunner:
                 self.final_text = clean_content
 
             if not tool_calls:
+                # A message sent while the model was writing its answer arrives
+                # with nothing left to do. Carrying on here is what makes "send
+                # now" mean now, rather than after the turn that is ending.
+                if not self._is_sub and self._absorb_steering():
+                    continue
                 return final_text
 
             _close_line()
@@ -784,6 +791,15 @@ class AgentRunner:
             # The parent must not read a partial result as a finished one.
             return self._partial(f"[incomplete: hit the {max_steps}-step limit]")
         return final_text or "(stopped: reached max steps)"
+
+    def _absorb_steering(self) -> bool:
+        """Add any mid-turn messages to the conversation. True if there were any."""
+        notes = self.core.take_steer()
+        for note in notes:
+            self.messages.append({"role": "user", "content": note})
+            self.activity.append(f"steered: {note[:60]}")
+            self._emit(f"[cyan]{self._prefix}› {safe(note)}[/cyan]")
+        return bool(notes)
 
     def _run_tool_call(self, tc: Any) -> None:
         """Execute one tool call and ALWAYS append its result message.
@@ -943,6 +959,11 @@ class Agent:
         # every worker to finish (the async exception only ever reached the parent).
         self.cancel = threading.Event()
         self._sub_threads: set[threading.Thread] = set()
+        # Messages sent while a turn is already running (Ctrl-S in the REPL,
+        # Ctrl/Cmd-S in the web UI). The running turn picks them up at its next
+        # step, so a turn heading the wrong way can be redirected without being
+        # interrupted and restarted.
+        self._steer: list[str] = []
         self._tls = threading.local()
         self.permissions.io_lock = self.io_lock
 
@@ -986,6 +1007,25 @@ class Agent:
     def refresh_system(self) -> None:
         """Rewrite the live system prompt to reflect current plan/effort/etc."""
         self.main.messages[0] = {"role": "system", "content": self._system()}
+
+    def steer(self, text: str) -> bool:
+        """Hand a message to the turn that is already running.
+
+        Queuing waits for the turn to end; this does not. The message is added to
+        the conversation at the next step boundary, so the model sees it before
+        deciding what to do next."""
+        text = (text or "").strip()
+        if not text:
+            return False
+        with self.io_lock:
+            self._steer.append(text)
+        return True
+
+    def take_steer(self) -> list[str]:
+        """Drain the messages sent mid-turn, if any."""
+        with self.io_lock:
+            pending, self._steer = self._steer, []
+        return pending
 
     def request_cancel(self) -> None:
         """Stop every runner as soon as it reaches a safe point, and nudge the

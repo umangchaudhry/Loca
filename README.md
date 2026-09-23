@@ -106,7 +106,13 @@ before anything that changes your machine.** Type `/help` to see all commands.
   placeholder. It's hidden by default (the toolbar's `✻ thinking · 12s` already tells you
   it's alive); `show_reasoning = true` in your config turns it on for every session.
 - **Switch models** (`/model`, `/models`) — change models mid-conversation, or just say
-  "use the small model."
+  "use the small model." Loca picks the tiers itself (smallest → `small`, biggest →
+  `large`, each context window fitted to your RAM); to overrule it, pin a file to a tier
+  in `~/.loca/settings.toml` under `[models]`, or use the browser UI's model panel.
+- **Steer a running turn** — typing while Loca works queues your message for afterwards;
+  press **Ctrl-S** to hand it to the turn *already running* instead. It lands at the next
+  step, so you can redirect a task heading the wrong way without interrupting it and
+  starting over.
 - **Sub-agents** — Loca spins up focused helpers to handle parts of a task, sometimes in
   parallel. It ships with three built-in ones — `explore` (read-only code search), `plan`
   (design an approach), and `general` (do a self-contained chunk end-to-end) — and you can
@@ -127,8 +133,9 @@ before anything that changes your machine.** Type `/help` to see all commands.
   `/undo <turn>` rewinds further back. It covers the file tools, not files a shell
   command wrote.
 - **Sessions** — `/save` and `/resume` to continue later (or `loca --resume <name>`).
-- **Mention files** — type `@path/to/file` to pull a file (or an image, for vision models)
-  into your message.
+- **Mention files** — type `@path/to/file` to pull a file into your message: text is inlined,
+  a PDF arrives as its extracted text, an image goes to a vision model. Quote a path with
+  spaces: `@"My Notes/todo.md"`.
 - **Reads PDFs & images, not just code** — `read_file` extracts text from PDFs and (with a
   vision model configured) loads images, so Loca can look at a spec or a screenshot mid-task.
 - **Safe by default** — answers render as Markdown (syntax-highlighted code); Loca retries
@@ -145,6 +152,21 @@ exits — handy in scripts.
 > put them in `~/.loca/` to apply everywhere, or in the project folder for just that project.
 
 ---
+
+## A browser UI (optional)
+
+Loca ships a siloed web front end for the same agent — projects and chat history
+in a sidebar, live context/memory/sub-agent panels, and the same prompt with
+slash commands. It adds no dependencies: standard-library HTTP, three static
+files, no build step.
+
+```bash
+./webui/loca-ui                # open it in your browser
+./webui/mac/install.sh         # or build ~/Applications/Loca.app to double-click
+```
+
+See [`webui/README.md`](webui/README.md). The CLI is unaffected — `localagent`
+imports nothing from it, and deleting the folder leaves Loca exactly as it was.
 
 ## Configuration
 

@@ -271,6 +271,21 @@ def build_session(agent, console, *, input=None, output=None):
         ctrl.console.print(f"› (queued) {text}", style="dim", markup=False, highlight=False)
         event.current_buffer.reset()
 
+    @turn_kb.add("c-s")
+    def _(event):
+        # Enter queues for the next turn; Ctrl-S hands the message to the turn
+        # already running, so you can redirect it instead of interrupting and
+        # starting over.
+        ctrl = _ACTIVE
+        text = event.current_buffer.text
+        if not isinstance(ctrl, _LiveTurn) or not text.strip():
+            return
+        if ctrl.steer(text):
+            ctrl.console.print(
+                f"› (sent now) {text}", style="cyan", markup=False, highlight=False
+            )
+            event.current_buffer.reset()
+
     @turn_kb.add("escape", eager=True)  # eager: don't wait for an escape sequence
     def _(event):
         ctrl = _ACTIVE
@@ -594,7 +609,7 @@ def run_turn_interruptible(run_fn, console, on_cancel=None) -> str:
 # the next message, Shift+Tab cycles mode, Esc interrupts, Ctrl-C exits. The
 # worker's output is routed above the prompt via prompt_toolkit's StdoutProxy.
 
-TURN_PLACEHOLDER = "✻ working — type here to queue the next message"
+TURN_PLACEHOLDER = "✻ working — type to queue, ctrl-s to send now"
 
 # How long a second Ctrl-C still counts as "I meant it" (quit rather than cancel).
 DOUBLE_TAP_SECONDS = 2.0
@@ -712,9 +727,12 @@ class _LiveTurn:
     suspend_interrupt() work with either controller.
     """
 
-    def __init__(self, session, console, on_cancel=None):
+    def __init__(self, session, console, on_cancel=None, on_steer=None):
         self.session = session
         self.console = console
+        # Called by Ctrl-S to hand a message to the running turn; None when the
+        # caller has nothing to steer (the fallback path has no live input).
+        self.on_steer = on_steer
         self.queued: list[str] = []  # messages typed while the turn ran
         self.draft = ""  # unsubmitted input text, carried into the next prompt
         self.status = "ok"
@@ -733,6 +751,14 @@ class _LiveTurn:
         self._granted = threading.Event()
         self._released = threading.Event()
         self._main_ack = threading.Event()  # main thread saw `done` and left run()
+
+    def steer(self, text: str) -> bool:
+        if self.on_steer is None or self.done.is_set():
+            return False
+        try:
+            return bool(self.on_steer(text))
+        except Exception:
+            return False
 
     # -- worker side -------------------------------------------------------
     def start(self, run_fn) -> None:
@@ -886,7 +912,7 @@ class _LiveTurn:
             self.draft = self.session.default_buffer.text
 
 
-def run_turn_live(session, run_fn, console, on_cancel=None) -> _LiveTurn | None:
+def run_turn_live(session, run_fn, console, on_cancel=None, on_steer=None) -> _LiveTurn | None:
     """Run a turn with the input area kept live: output streams above the
     prompt, typing queues messages, Shift+Tab changes mode, Esc interrupts,
     Ctrl-C exits (ReplExit). Returns the finished _LiveTurn (.queued / .draft /
@@ -901,7 +927,7 @@ def run_turn_live(session, run_fn, console, on_cancel=None) -> _LiveTurn | None:
     proxy = StdoutProxy(raw=True)
     writer = _CompleteLineWriter(proxy)
     turn_begin()
-    ctrl = _LiveTurn(session, console, on_cancel=on_cancel)
+    ctrl = _LiveTurn(session, console, on_cancel=on_cancel, on_steer=on_steer)
     old_out, old_err = sys.stdout, sys.stderr
     _ACTIVE = ctrl
     sys.stdout = writer  # Rich resolves sys.stdout dynamically → output goes

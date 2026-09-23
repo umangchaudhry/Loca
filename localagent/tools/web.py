@@ -417,8 +417,10 @@ TOOLS = [
         name="web_search",
         description=(
             "Search the web and return a list of results (title, URL, and a short "
-            "snippet when available). Follow up with web_fetch to read a result, or "
-            "use deep_research to search-and-read several sources at once."
+            "snippet when available). Use it FIRST for anything that may have changed "
+            "since your training data: current AI models, package versions, prices, "
+            "news. Follow up with web_fetch to read a result, or use deep_research to "
+            "search-and-read several sources at once."
         ),
         parameters={
             "type": "object",

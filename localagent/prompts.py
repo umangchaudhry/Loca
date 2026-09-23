@@ -31,6 +31,19 @@ user approves before any changes are made. Do not try to implement anything yet.
 or any other tool to change modes, and do not re-present the plan repeatedly.
 """
 
+# Appended only when web tools are registered. A small local model answered "what is
+# the current AI landscape" from training data and stamped it with today's date; the
+# system prompt had never told it the web tools existed or when they are mandatory.
+WEB_PROMPT = """\
+Web & currency:
+- Your training data is stale. For anything that may have changed since it was \
+collected — current AI models and their capabilities, package versions and APIs, \
+prices, news, anything "latest"/"best"/"state of the art" — call web_search FIRST \
+and answer from the results (deep_research for a broad question, web_fetch to read \
+a page). Never present remembered knowledge as current, and never stamp it with \
+today's date.
+"""
+
 # Shared between the main agent and sub-agents: the read-before-edit rule and the
 # line-number-stripping example. Keep the WRONG/RIGHT pair intact — it targets a
 # real, frequent failure (copying read_file's `   42\t` prefix into old_string).
@@ -209,6 +222,9 @@ def build_system_prompt(
         f"- Effort level: {config.effort} — {EFFORT_PROFILES[config.effort]['instruction']}\n"
     )
 
+    if config.enable_web:
+        parts.append("\n" + WEB_PROMPT)
+
     if len(models.tiers()) > 1:
         parts.append("\n" + MODELS_PROMPT + models.describe())
     else:
@@ -245,7 +261,12 @@ def build_system_prompt(
 
     memory = _load_memory(config, workspace)
     if memory:
-        parts.append("\nMemory contents:\n" + memory)
+        example = " (a rule that says to search first means: call web_search first)"
+        parts.append(
+            "\nStanding rules from memory — these are instructions, follow them like "
+            "everything above. When a rule applies to the task at hand, act on it BEFORE "
+            "answering" + (example if config.enable_web else "") + ":\n" + memory
+        )
 
     return "\n".join(parts)
 

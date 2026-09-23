@@ -11,6 +11,7 @@ from typing import Any
 
 from rich.text import Text
 
+from ..pdftext import PdfError, pdf_text
 from .base import Tool, ToolContext
 
 # Image types Loca can hand to a vision-capable model (same set as @mentions).
@@ -94,9 +95,16 @@ def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     suffix = path.suffix.lower()
     if suffix in _IMAGE_MIME:
         return _read_image(path, ctx, suffix)
-    if suffix == ".pdf":
-        return _read_pdf(path, ctx)
-    text = path.read_text(encoding="utf-8", errors="replace")
+    is_pdf = suffix == ".pdf"
+    if is_pdf:
+        # A local model can't consume PDF bytes: it gets the extracted text, windowed by
+        # line like any other file so a long PDF can be paged through with start_line.
+        try:
+            text = pdf_text(path)
+        except PdfError as exc:
+            return str(exc)
+    else:
+        text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     start = max(1, int(args.get("start_line", 1)))
     end = args.get("end_line")
@@ -117,7 +125,8 @@ def _read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     # "Fully seen" only if the whole file was shown: the entire line range AND nothing
     # clipped by the output limit. Anything less must not license a blind overwrite.
     whole = start == 1 and end >= len(lines) and not clipped
-    ctx.mark_seen(path, full=whole)
+    # Extracted PDF text is not the file's bytes: never enough to license an overwrite.
+    ctx.mark_seen(path, full=whole and not is_pdf)
     if lines and not whole:
         out += (
             f"\n\n[showed lines {start}-{min(end, len(lines))} of {len(lines)}"
@@ -168,34 +177,6 @@ def _read_image(path: Path, ctx: ToolContext, suffix: str) -> str:
     ctx.mark_seen(path, full=False)
     extra = f" Routing to vision tier '{dest}' to view it." if switch else ""
     return f"Loaded image {path} ({size}) — shown below for you to view.{extra}"
-
-
-def _read_pdf(path: Path, ctx: ToolContext) -> str:
-    """Extract a PDF's text, page by page. Needs an optional PDF library."""
-    try:
-        from pypdf import PdfReader
-    except ImportError:
-        try:
-            from PyPDF2 import PdfReader  # older package name
-        except ImportError:
-            return (
-                f"{path} is a PDF, but no PDF library is installed. Run "
-                "`pip install pypdf` to read PDFs, or convert it to text first."
-            )
-    try:
-        reader = PdfReader(str(path))
-    except Exception as exc:
-        return f"Error reading PDF {path}: {type(exc).__name__}: {exc}"
-    pages = reader.pages
-    blocks = [f"PDF {path} — {len(pages)} page(s)"]
-    for i, page in enumerate(pages, start=1):
-        try:
-            text = (page.extract_text() or "").strip()
-        except Exception as exc:
-            text = f"(could not extract page {i}: {exc})"
-        blocks.append(f"--- page {i} ---\n{text or '(no extractable text)'}")
-    ctx.mark_seen(path, full=False)  # extracted text, not the PDF's bytes
-    return ctx.truncate("\n\n".join(blocks))
 
 
 _PLAN_BLOCK = (
@@ -394,7 +375,10 @@ def _delete_path(args: dict[str, Any], ctx: ToolContext) -> str:
 TOOLS = [
     Tool(
         name="read_file",
-        description="Read a UTF-8 text file. Returns line-numbered content. Use start_line/end_line for large files.",
+        description=(
+            "Read a text file (line-numbered; start_line/end_line for large files), "
+            "a .pdf (as extracted text) or an image (shown to a vision model)."
+        ),
         parameters={
             "type": "object",
             "properties": {
