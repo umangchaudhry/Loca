@@ -172,14 +172,32 @@ class LlamaServerManager:
     def _default_tier(self) -> str:
         return self.config.default_tier or "default"
 
+    def _swa_full(self, spec: ModelSpec) -> bool:
+        """Will this server run with a full-size sliding-window cache? Loca never
+        passes ``--swa-full``, but a user can through ``llama_server_args`` or a
+        tier's ``server_args`` — and then a gpt-oss/Gemma model costs about twice
+        what the sliding-window-aware estimate says."""
+        return hardware.swa_full_requested(
+            list(self.config.llama_server_args) + list(spec.server_args or [])
+        )
+
     def _cost_of(self, spec: ModelSpec, ctx: int) -> int:
         gguf = Path(spec.gguf).expanduser()
         try:
             model_bytes = gguf.stat().st_size
         except OSError:
             model_bytes = 0
-        bpt, _native = hardware.model_kv_profile(gguf, self._effective_cache_type())
+        bpt, _native = hardware.model_kv_profile(
+            gguf, self._effective_cache_type(), self._swa_full(spec)
+        )
         return hardware.server_bytes(model_bytes, ctx or _DEFAULT_CTX, bpt)
+
+    def estimate_bytes(self, spec: ModelSpec) -> int:
+        """What a server for ``spec`` will cost in GPU memory (weights + KV cache
+        at its configured context + compute buffers), priced exactly as the
+        arbiter prices it. Startup preloading uses this so the two never
+        disagree about what fits."""
+        return self._cost_of(spec, spec.ctx or _DEFAULT_CTX)
 
     def _used_bytes_locked(self, excluding: str) -> int:
         return sum(
@@ -281,7 +299,9 @@ class LlamaServerManager:
         if fits():
             return spec, cost
         gguf = Path(spec.gguf).expanduser()
-        bpt, _native = hardware.model_kv_profile(gguf, self._effective_cache_type())
+        bpt, _native = hardware.model_kv_profile(
+            gguf, self._effective_cache_type(), self._swa_full(spec)
+        )
         base_cost = self._cost_of(spec, 0) - _DEFAULT_CTX * bpt  # weights + buffers
         headroom = budget - self._used_bytes_locked(tier) - base_cost
         fit_ctx = (int(headroom // bpt) // _CTX_STEP) * _CTX_STEP if headroom > 0 else 0

@@ -10,6 +10,13 @@ Reads just enough of a .gguf file's metadata to size things honestly:
   ``<arch>.attention.key_length`` / ``value_length``, ``<arch>.embedding_length``
   — the real KV-cache geometry, replacing the one-size-fits-all
   bytes-per-token constant in hardware.py
+* ``<arch>.full_attention_interval``, ``<arch>.attention.sliding_window``
+  (``_pattern``) and the presence of ``<arch>.ssm.*`` — which layers actually
+  hold a growing KV cache. Hybrid models (Qwen3.5/3.6, Qwen3-Next) keep one
+  attention layer in every ``full_attention_interval``; the rest are recurrent
+  layers with a fixed-size state. Sliding-window layers (gpt-oss, Gemma) cache
+  only the window. Pricing every layer at full length overestimates the cache
+  ~4x on Qwen3.6 and ~2x on gpt-oss.
 
 Every entry point returns ``{}`` on any parse problem (truncated file, not a
 GGUF, unsupported version, garbage) — callers always have a heuristic fallback.
@@ -102,21 +109,17 @@ def _value(f: BinaryIO, vtype: int) -> Any:
     raise _Stop  # unknown value type: byte offsets are lost from here on
 
 
-# The metadata this module exists to fetch. Once all of these are present the
-# parse stops early (before the huge tokenizer arrays).
-_WANTED_SUFFIXES = (
-    "context_length",
-    "block_count",
-    "embedding_length",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
-)
-
-
 def read_metadata(path: str | Path) -> dict[str, Any]:
-    """The GGUF header's metadata KVs (best-effort). ``{}`` on any problem."""
+    """The GGUF header's metadata KVs (best-effort). ``{}`` on any problem.
+
+    The parse runs until the vocab-sized tokenizer arrays (where ``_value``
+    raises ``_Stop``) rather than stopping at a fixed set of keys: the layout
+    keys that decide how many layers hold a KV cache (``full_attention_interval``,
+    ``ssm.*``) come AFTER the geometry keys in real headers, and an early stop
+    silently missed them. Everything before the tokenizer is a few hundred
+    scalars and short strings, and big numeric arrays are seeked past, so
+    reading to that point costs nothing measurable.
+    """
     out: dict[str, Any] = {}
     try:
         with open(path, "rb") as f:
@@ -129,22 +132,17 @@ def read_metadata(path: str | Path) -> dict[str, Any]:
             n_kv = _u64(f)
             if n_kv > _MAX_KV_COUNT:
                 return {}
-            wanted: set[str] | None = None
-            for _ in range(n_kv):
-                key = _string(f)
-                vtype = _u32(f)
-                val = _value(f, vtype)
-                if val is not None:
-                    out[key] = val
-                if wanted is None and "general.architecture" in out:
-                    arch = out["general.architecture"]
-                    wanted = {f"{arch}.{s}" for s in _WANTED_SUFFIXES}
-                if wanted is not None and wanted.issubset(out.keys()):
-                    break  # everything we care about is in hand
-    except _Stop:
-        pass  # partial read: return what was collected
+            try:
+                for _ in range(n_kv):
+                    key = _string(f)
+                    vtype = _u32(f)
+                    val = _value(f, vtype)
+                    if val is not None:
+                        out[key] = val
+            except (_Stop, EOFError, struct.error):
+                pass  # partial read: keep the keys already collected
     except Exception:
-        return {}
+        return {}  # bad preamble / unopenable: nothing trustworthy at all
     return out
 
 
@@ -153,7 +151,13 @@ def model_meta(path: str | Path) -> dict[str, Any]:
 
     Keys (present only when the header carries them): ``architecture``,
     ``context_length``, ``block_count``, ``embedding_length``, ``head_count``,
-    ``head_count_kv``, ``key_length``, ``value_length``.
+    ``head_count_kv``, ``key_length``, ``value_length``, and the attention
+    layout: ``full_attention_interval`` or an explicit per-layer
+    ``recurrent_layers`` array (hybrid recurrent/attention models),
+    ``sliding_window`` / ``sliding_window_pattern``, and ``has_recurrent_layers``
+    (True when the header carries any ``<arch>.ssm.*`` key). Key names follow
+    llama.cpp's ``llama-arch.cpp`` (``%s.full_attention_interval``,
+    ``%s.attention.recurrent_layers``, ``%s.attention.sliding_window[_pattern]``).
     """
     md = read_metadata(path)
     arch = md.get("general.architecture")
@@ -168,9 +172,14 @@ def model_meta(path: str | Path) -> dict[str, Any]:
         "head_count_kv": "attention.head_count_kv",
         "key_length": "attention.key_length",
         "value_length": "attention.value_length",
+        "full_attention_interval": "full_attention_interval",
+        "recurrent_layers": "attention.recurrent_layers",
+        "sliding_window": "attention.sliding_window",
+        "sliding_window_pattern": "attention.sliding_window_pattern",
     }
     for name, suffix in fields.items():
         val = md.get(f"{arch}.{suffix}")
         if val is not None:
             out[name] = val
+    out["has_recurrent_layers"] = any(k.startswith(f"{arch}.ssm.") for k in md)
     return out

@@ -55,18 +55,134 @@ _KV_ELEMENT_BYTES = {
 }
 
 
-def kv_bytes_per_token_from_meta(meta: dict, cache_type: str | None) -> int | None:
-    """Exact per-token KV cost from a model's real geometry (ggufmeta.model_meta),
-    or None when the header didn't carry enough to compute it.
+# Sliding-window layer layout by architecture, for headers that carry
+# ``attention.sliding_window`` but no ``sliding_window_pattern``. These are the
+# ``swa_period`` defaults in llama.cpp b9770's ``src/models/<arch>.cpp``, applied
+# through ``hparams.set_swa_pattern(n)`` (``src/llama-hparams.cpp``): layer ``il``
+# is a sliding-window layer unless ``(il + 1) % n == 0``, so ``block_count // n``
+# layers cache the full context. Architectures not listed here are priced at
+# full length on every layer — an overestimate, which is the safe direction.
+_SWA_PATTERN_BY_ARCH = {
+    "gpt-oss": 2,   # alternating full / 128-token sliding layers
+    "gemma2": 2,
+    "gemma3": 6,    # five sliding layers, then one full
+    "gemma3n": 5,
+    "cohere2": 4,
+}
 
-    Per token the cache stores, for every layer, K (head_dim × kv_heads) and
-    V (likewise). Models that omit key/value_length derive head_dim from
-    embedding_length / head_count; models with per-layer kv-head arrays are
-    summed layer by layer.
+# Architectures whose sliding-window pattern is DENSE-FIRST — llama.cpp calls
+# ``set_swa_pattern(n, /*dense_first=*/true)``, making layer ``il`` full when
+# ``il % n == 0`` rather than ``(il + 1) % n == 0`` (``src/models/cohere2moe.cpp``).
+# The two differ by one layer whenever ``block_count`` is not a multiple of ``n``,
+# and guessing wrong in this direction would UNDER-count the cache.
+_SWA_DENSE_FIRST = {"cohere2moe"}
+
+# Architectures that cap KV to their first N layers (llama.cpp
+# ``hparams.n_layer_kv_from_start``): later layers reuse an earlier layer's cache
+# and allocate none of their own (``src/models/gemma3n.cpp`` sets 20).
+_KV_LAYERS_FROM_START = {"gemma3n": 20}
+
+# Hybrid recurrent architectures, and the full-attention interval llama.cpp
+# assumes when the header carries neither ``attention.recurrent_layers`` nor
+# ``full_attention_interval`` (``src/models/qwen35moe.cpp``, ``qwen35.cpp``,
+# ``qwen3next.cpp`` all default it to 4). Without this a converted GGUF that
+# omits the key would be priced on every layer, defeating the whole point.
+_HYBRID_DEFAULT_INTERVAL = {"qwen35": 4, "qwen35moe": 4, "qwen3next": 4}
+
+
+def swa_full_requested(args=None) -> bool:
+    """True when llama-server will be run with a FULL-size sliding-window cache.
+
+    ``--swa-full`` (or ``LLAMA_ARG_SWA_FULL``) makes llama.cpp allocate the
+    sliding-window layers at the full context instead of ``n_swa`` cells
+    (``src/llama-kv-cache-iswa.cpp``), which roughly doubles the per-token cost
+    of a gpt-oss/Gemma model. Loca never passes it, but a user can via
+    ``llama_server_args`` / a tier's ``server_args``, and an estimate that
+    ignored it would be too LOW — the one direction that risks an OOM.
+    """
+    for arg in args or ():
+        text = str(arg)
+        if text == "--swa-full" or text.startswith("--swa-full="):
+            return True
+    env = os.environ.get("LLAMA_ARG_SWA_FULL", "").strip().lower()
+    return bool(env) and env not in ("0", "false", "no", "off")
+
+
+def attention_layer_mask(meta: dict, swa_full: bool = False) -> list[bool] | None:
+    """Which layers hold a KV cache that grows with the context: True per layer.
+
+    Three layouts shrink it, all mirroring llama.cpp b9770.
+
+    **Hybrid recurrent models** (Qwen3.5/3.6, Qwen3-Next) either list their
+    recurrent layers outright (``attention.recurrent_layers``, one flag per
+    layer) or declare ``full_attention_interval``: layer ``i`` is attention only
+    when ``(i + 1) % interval == 0`` (``src/models/qwen35moe.cpp``, which
+    defaults that interval to 4 when the header omits it — so do we, for the
+    architectures that rule belongs to). The rest are Gated-DeltaNet/SSM layers
+    whose state is a fixed few MB per sequence (covered by the compute-buffer
+    margin), not a per-token cache.
+
+    **Sliding-window models** (gpt-oss, Gemma) cache only ``sliding_window``
+    tokens on their windowed layers — llama.cpp sizes that cache at
+    ``n_swa * n_seq + n_ubatch`` cells (``src/llama-kv-cache-iswa.cpp``), a fixed
+    cost — so only their full-attention layers count. Pass ``swa_full=True``
+    when the server runs with ``--swa-full``, which makes those layers cache the
+    whole context after all (see :func:`swa_full_requested`).
+
+    **KV-sharing models** (gemma3n) cap the cache to their first
+    ``n_layer_kv_from_start`` layers; later layers reuse an earlier layer's.
+
+    Returns None when ``block_count`` is missing.
     """
     blocks = meta.get("block_count")
     if not isinstance(blocks, int) or blocks <= 0:
         return None
+    arch = str(meta.get("architecture") or "")
+    mask = [True] * blocks
+
+    recurrent = meta.get("recurrent_layers")
+    interval = meta.get("full_attention_interval")
+    if (not isinstance(interval, int) or interval <= 1) and meta.get("has_recurrent_layers"):
+        interval = _HYBRID_DEFAULT_INTERVAL.get(arch, interval)
+    if isinstance(recurrent, list) and len(recurrent) == blocks:
+        mask = [not bool(r) for r in recurrent]  # the explicit list wins, as in llama.cpp
+    elif isinstance(interval, int) and interval > 1:
+        mask = [((i + 1) % interval == 0) and m for i, m in enumerate(mask)]
+
+    window = meta.get("sliding_window")
+    if not swa_full and isinstance(window, int) and window > 0:
+        pattern = meta.get("sliding_window_pattern")
+        if not isinstance(pattern, int) or pattern <= 0:
+            pattern = _SWA_PATTERN_BY_ARCH.get(arch, 0)
+        if pattern > 1:
+            if arch in _SWA_DENSE_FIRST:
+                mask = [(i % pattern == 0) and m for i, m in enumerate(mask)]
+            else:
+                mask = [((i + 1) % pattern == 0) and m for i, m in enumerate(mask)]
+
+    cap = _KV_LAYERS_FROM_START.get(arch)
+    if isinstance(cap, int) and cap > 0:
+        mask = [m and i < cap for i, m in enumerate(mask)]
+    return mask
+
+
+def kv_bytes_per_token_from_meta(
+    meta: dict, cache_type: str | None, swa_full: bool = False
+) -> int | None:
+    """Exact per-token KV cost from a model's real geometry (ggufmeta.model_meta),
+    or None when the header didn't carry enough to compute it.
+
+    Per token the cache stores, for every full-attention layer, K (head_dim ×
+    kv_heads) and V (likewise). Models that omit key/value_length derive
+    head_dim from embedding_length / head_count; models with per-layer kv-head
+    arrays are summed layer by layer. Layers that never hold a growing cache —
+    recurrent layers of a hybrid model, sliding-window layers — are skipped
+    (see :func:`attention_layer_mask`); on Qwen3.6-35B that is 30 of 40 layers.
+    """
+    blocks = meta.get("block_count")
+    if not isinstance(blocks, int) or blocks <= 0:
+        return None
+    mask = attention_layer_mask(meta, swa_full) or [True] * blocks
     klen, vlen = meta.get("key_length"), meta.get("value_length")
     heads, emb = meta.get("head_count"), meta.get("embedding_length")
     if isinstance(heads, list):  # per-layer attention heads: use the first
@@ -83,27 +199,37 @@ def kv_bytes_per_token_from_meta(meta: dict, cache_type: str | None) -> int | No
     if isinstance(kv_heads, list):  # per-layer GQA: sum instead of multiplying
         if len(kv_heads) != blocks or not all(isinstance(h, int) for h in kv_heads):
             return None
-        elems = sum(h * (klen + vlen) for h in kv_heads)
+        per_layer = list(kv_heads)
     elif isinstance(kv_heads, int) and kv_heads > 0:
-        elems = blocks * kv_heads * (klen + vlen)
+        per_layer = [kv_heads] * blocks
     elif isinstance(heads, int) and heads > 0:  # no GQA metadata: assume MHA
-        elems = blocks * heads * (klen + vlen)
+        per_layer = [heads] * blocks
     else:
         return None
+    elems = sum(h * (klen + vlen) for h, keep in zip(per_layer, mask) if keep)
+    if elems <= 0:
+        return None  # a header claiming no attention layers at all is not trustworthy
     per_elem = _KV_ELEMENT_BYTES.get((cache_type or "f16").lower(), 2.0)
     return int(elems * per_elem)
 
 
-def model_kv_profile(gguf_path, cache_type: str | None) -> tuple[int, int]:
+def model_kv_profile(
+    gguf_path, cache_type: str | None, swa_full: bool = False
+) -> tuple[int, int]:
     """(bytes_per_token, native_max_ctx) for a model file, from its GGUF header
-    when readable, else the conservative heuristics. Never raises."""
+    when readable, else the conservative heuristics. Never raises.
+
+    ``swa_full`` prices sliding-window layers at the full context, as llama.cpp
+    does under ``--swa-full`` (:func:`swa_full_requested`)."""
     from . import ggufmeta
 
     try:
         meta = ggufmeta.model_meta(gguf_path)
     except Exception:  # pragma: no cover - model_meta already swallows
         meta = {}
-    bpt = kv_bytes_per_token_from_meta(meta, cache_type) or kv_bytes_per_token(cache_type)
+    bpt = kv_bytes_per_token_from_meta(meta, cache_type, swa_full) or kv_bytes_per_token(
+        cache_type
+    )
     native = meta.get("context_length")
     if not isinstance(native, int) or native <= 0:
         native = _NATIVE_MAX

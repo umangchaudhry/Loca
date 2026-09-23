@@ -198,12 +198,16 @@ memory, so there's nothing to hand-tune. `hardware.py`:
 - `total_ram_gb()` reads system RAM via `os.sysconf` (no dependency).
 - `recommend_models(ram)` → the curated set for the tier: 32 GB → gpt-oss-20b; 48–64 GB →
   + Qwen3.6-35B; 128 GB → + gpt-oss-120b; under 32 GB is unsupported.
-- `auto_ctx(model_bytes, ram, bytes_per_token)` → a safe context window: `(0.70·RAM −
-  weights − ~3 GB) ÷ per-token KV cost`, clamped to [8k, 128k] and rounded to 4k. The KV
-  cost depends on the cache type (`kv_bytes_per_token`): ~140 KB/token at f16, ~75 KB at
-  q8_0. Quantizing the cache (the q8_0 default) roughly doubles the context that fits — it's
-  what gets a 30B+ model to 128k on a 48 GB Mac. `servers.py` passes `-ctk/-ctv` + `-fa on`
-  to match. `compaction_chars(ctx)` derives the compaction threshold (~60% of the window).
+- `auto_ctx(model_bytes, ram, bytes_per_token, native_max)` → a safe context window:
+  `(0.70·RAM − weights − ~3 GB) ÷ per-token KV cost`, clamped to [8k, the model's trained
+  context] and rounded to 4k. The KV cost comes from the GGUF header's real geometry
+  (`model_kv_profile` → `kv_bytes_per_token_from_meta`), counting only the layers that hold
+  a cache which grows with the context — on Qwen3.6-35B that is 10 of 40 layers (10.9
+  KB/token at q8_0), on gpt-oss-20b 12 of 24 (13 KB/token). An unreadable header falls back
+  to the flat `kv_bytes_per_token` heuristic (~140 KB/token at f16, ~75 KB at q8_0).
+  Quantizing the cache (the q8_0 default) roughly halves the cost per token; `servers.py`
+  passes `-ctk/-ctv` + `-fa on` to match. `compaction_chars(ctx)` derives the compaction
+  threshold (~60% of the window).
 
 `loca --init` / `/init` (`setup.py`) detects RAM, confirms, downloads the tier's models, and
 writes a global `~/.config/loca/config.toml` pinning the tiers with auto-sized `ctx` and

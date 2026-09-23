@@ -1120,12 +1120,11 @@ class Agent:
         lazily on first use. The vision tier stays lazy too: it's only needed
         when a turn carries an image.
         """
-        from .hardware import gpu_budget_bytes, kv_bytes_per_token, server_bytes
+        from .hardware import gpu_budget_bytes
 
         candidates = [self.models.default_tier(), self.config.router_tier]
         candidates += [t for t in self.models.tiers() if t != self.config.vision_tier]
         budget = gpu_budget_bytes()
-        kv = kv_bytes_per_token(self.config.kv_cache_type)
         started: list[str] = []
         seen: set[str] = set()
         used = 0
@@ -1139,8 +1138,10 @@ class Agent:
             gguf = Path(spec.gguf).expanduser()
             if not gguf.is_file():
                 continue
-            # llama-server defaults to a 4k window when ctx is unset.
-            cost = server_bytes(gguf.stat().st_size, spec.ctx or 4096, kv)
+            # Priced by the arbiter's own estimator (real GGUF geometry), so the
+            # startup decision and the later eviction decisions agree. It used
+            # to use a flat per-token heuristic that priced Qwen3.6 ~7x too high.
+            cost = self.llama.estimate_bytes(spec)
             if started and used + cost > budget:
                 continue  # doesn't fit alongside what's already loading
             try:

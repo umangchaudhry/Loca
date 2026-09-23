@@ -46,3 +46,26 @@ def test_auto_ctx_quantized_cache_unlocks_more_context():
     q8_ctx = h.auto_ctx(model, ram, bytes_per_token=h.kv_bytes_per_token("q8_0"))
     assert q8_ctx > f16_ctx
     assert q8_ctx % 4096 == 0 and q8_ctx <= 131072
+
+
+def test_hybrid_qwen36_reaches_its_native_context_on_48gb():
+    # End to end on the real file's geometry: 22.1GB weights, 48GB Mac, q8_0.
+    # Pricing all 40 layers (the old behaviour, 43,520 B/token) left the window
+    # memory-bound at 245,760; pricing only the 10 that actually cache reaches
+    # the model's native 262,144 with room to spare.
+    qwen_bytes = 22_134_528_992
+    meta = {
+        "architecture": "qwen35moe", "block_count": 40, "head_count_kv": 2,
+        "key_length": 256, "value_length": 256, "full_attention_interval": 4,
+        "has_recurrent_layers": True,
+    }
+    bpt = h.kv_bytes_per_token_from_meta(meta, "q8_0")
+    assert bpt == 10_880
+    assert h.auto_ctx(qwen_bytes, 48 * _GB, 262144, bpt) == 262_144
+
+    every_layer = h.kv_bytes_per_token_from_meta(
+        {k: v for k, v in meta.items() if k not in ("full_attention_interval", "has_recurrent_layers")},
+        "q8_0",
+    )
+    assert every_layer == 43_520
+    assert h.auto_ctx(qwen_bytes, 48 * _GB, 262144, every_layer) == 245_760
