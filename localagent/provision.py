@@ -22,7 +22,11 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-LATEST_RELEASE_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+# Recent releases, newest first. Not /releases/latest: llama.cpp publishes its
+# bNNNN builds as prereleases, which "latest" skips, so it names a release with
+# no binaries at all (v0.5.0 carries one text file). The newest release that
+# actually has our asset is picked from the list instead.
+RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30"
 BIN_DIR = Path.home() / ".loca" / "bin"
 
 
@@ -54,20 +58,28 @@ def _log(console, msg: str) -> None:
     (console.print if console is not None else print)(msg)
 
 
+def _pick_release(releases: list[dict], want: str) -> tuple[str, dict]:
+    """The newest non-draft release with a ``want`` tarball, and that asset.
+
+    Prereleases count: that is how llama.cpp marks its ordinary builds.
+    """
+    for release in releases:
+        if release.get("draft"):
+            continue
+        for asset in release.get("assets", []):
+            if want in asset["name"] and asset["name"].endswith(".tar.gz"):
+                return release.get("tag_name", "?"), asset
+    raise RuntimeError(f"No '{want}' asset in the {len(releases)} most recent llama.cpp releases.")
+
+
 def setup_llama(console=None) -> Path:
     """Download + install the latest macOS llama-server into ~/.loca/bin. Returns its path."""
     want = _asset_substring()
     _log(console, "Querying latest llama.cpp release…")
-    req = urllib.request.Request(LATEST_RELEASE_API, headers={"User-Agent": "loca"})
+    req = urllib.request.Request(RELEASES_API, headers={"User-Agent": "loca"})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        release = json.load(resp)
-    tag = release.get("tag_name", "?")
-    asset = next(
-        (a for a in release.get("assets", []) if want in a["name"] and a["name"].endswith(".tar.gz")),
-        None,
-    )
-    if asset is None:
-        raise RuntimeError(f"No '{want}' asset found in llama.cpp release {tag}.")
+        releases = json.load(resp)
+    tag, asset = _pick_release(releases, want)
 
     _log(console, f"Downloading {asset['name']} ({asset['size'] // 1_000_000} MB) [{tag}]…")
     BIN_DIR.mkdir(parents=True, exist_ok=True)

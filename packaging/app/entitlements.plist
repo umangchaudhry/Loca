@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Hardened-runtime exceptions for the app, the bundled python3 and
+     llama-server. Everything they load is signed with the same Team ID, so
+     library validation needs no exception; add one here only with a reason. -->
+<plist version="1.0">
+<dict>
+</dict>
+</plist>

@@ -2224,4 +2224,9 @@
   connect();
   loadInstructions();
   get("/state").then(applySnapshot).catch(() => setMode("home"));
+  // With no model installed yet (a fresh install of the Mac app), open straight
+  // onto the model catalog rather than leaving "no model" to be puzzled over.
+  loadModels().then((d) => {
+    if (d && !(d.installed || []).length) openModels();
+  });
 })();

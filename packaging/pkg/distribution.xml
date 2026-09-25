@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Template: packaging/build.sh fills in the @...@ values. -->
+<installer-gui-script minSpecVersion="2">
+  <title>Loca</title>
+  <conclusion file="conclusion.html" mime-type="text/html"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <domains enable_localSystem="true"/>
+  <volume-check>
+    <allowed-os-versions><os-version min="@MIN_MACOS@"/></allowed-os-versions>
+  </volume-check>
+  <choices-outline>
+    <line choice="default"><line choice="@PKG_ID@"/></line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="@PKG_ID@" visible="false"><pkg-ref id="@PKG_ID@"/></choice>
+  <pkg-ref id="@PKG_ID@" version="@VERSION@" onConclusion="none">Loca-component.pkg</pkg-ref>
+</installer-gui-script>

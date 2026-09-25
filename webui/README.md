@@ -15,6 +15,10 @@ Or, from the repo root: `python -m webui`.
 
 ## As a Mac app
 
+The release installer ships a real, self-contained Loca.app — see
+[`packaging/README.md`](../packaging/README.md). What follows is the dev
+launcher, for running this checkout from the Dock.
+
 ```bash
 ./webui/mac/install.sh              # → ~/Applications/Loca.app
 ./webui/mac/install.sh /Applications

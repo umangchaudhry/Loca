@@ -120,3 +120,10 @@ def test_unknown_tier_key_warns_with_suggestion():
 def test_valid_config_loads_without_warnings(hermetic_config, recwarn):
     load_config(extra={"max_context_chars": 9000})
     assert not [w for w in recwarn.list if "Unknown config key" in str(w.message)]
+
+
+def test_llama_server_bin_from_env(hermetic_config, monkeypatch):
+    """The Mac app's launchers point Loca at the llama-server bundled inside it."""
+    (hermetic_config / "loca.toml").write_text('llama_server_bin = "/opt/elsewhere/llama-server"\n')
+    monkeypatch.setenv("LOCA_LLAMA_SERVER_BIN", "/Applications/Loca.app/llama/llama-server")
+    assert load_config().llama_server_bin == "/Applications/Loca.app/llama/llama-server"
