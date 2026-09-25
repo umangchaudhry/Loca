@@ -1,6 +1,6 @@
 [project]
 name = "loca"
-version = "0.1.0"
+version = "0.2.0"
 description = "Loca - a local, open-source agentic coding CLI that runs open models on your own machine via llama.cpp (or any OpenAI-compatible endpoint)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,6 +26,7 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 loca = "localagent.cli:main"
+loca-ui = "webui.server:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -45,4 +46,8 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 # Includes localagent/ and its data files (built-in skills/agents under
 # localagent/builtins/) — hatchling bundles non-Python files in the package by default.
-packages = ["localagent"]
+# webui/ is the browser front end (`loca-ui`, and what the Mac app shows); it
+# imports localagent, never the reverse. Its tests and the dev-only launcher
+# builder in webui/mac/ stay out of the wheel.
+packages = ["localagent", "webui"]
+exclude = ["webui/tests", "webui/mac", "webui/loca-ui"]

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Loca.pkg postinstall: put the `loca` command on PATH.
+#
+# /usr/local/bin is on every Mac's default PATH (/etc/paths) but does not exist
+# on a fresh Apple Silicon Mac. The link points into the app, so the CLI and the
+# app always share one Python and one llama-server, and updating the app
+# updates both.
+set -e
+app="${2%/}/Applications/Loca.app"
+mkdir -p /usr/local/bin
+ln -sfh "$app/Contents/Resources/bin/loca" /usr/local/bin/loca
+exit 0

@@ -16,3 +16,8 @@ models/
 
 # OS
 .DS_Store
+
+# Mac packaging (packaging/build.sh)
+*.p12
+*.p8
+*.certSigningRequest

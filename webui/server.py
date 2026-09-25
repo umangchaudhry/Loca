@@ -22,10 +22,12 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import os
 import secrets
 import signal
 import socket
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -395,6 +397,25 @@ def _free_port(host: str, preferred: int) -> int:
     return preferred
 
 
+def _watch_parent(app: _App, interval: float = 2.0) -> None:
+    """Stop the server once its parent exits.
+
+    An orphan is re-parented (to launchd, on macOS), so a changed ppid means the
+    parent is gone however it went — including a crash, which sends no signal.
+    """
+    parent = os.getppid()
+
+    def watch() -> None:
+        while not app.stopping:
+            if os.getppid() != parent:
+                print("parent process exited, stopping.", flush=True)
+                app.stop()
+                return
+            time.sleep(interval)
+
+    threading.Thread(target=watch, name="parent-watch", daemon=True).start()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="loca-ui", description="Loca, in a browser instead of a terminal."
@@ -417,6 +438,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--url-file",
         help="write the real URL here once listening (the Mac app reads it, since "
         "a busy port means the URL is not known until then)",
+    )
+    parser.add_argument(
+        "--exit-with-parent",
+        action="store_true",
+        help="stop when the process that started this one goes away (the Mac app "
+        "passes it with --linger, so a crashed app cannot strand loaded models)",
     )
     return parser
 
@@ -473,6 +500,8 @@ def main(argv: list[str] | None = None) -> int:
         signal.SIGTERM,
         lambda *_: threading.Thread(target=app.stop, daemon=True).start(),
     )
+    if args.exit_with_parent:
+        _watch_parent(app)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: packaging/build.sh fills in the @...@ values. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Loca</string>
+  <key>CFBundleDisplayName</key><string>Loca</string>
+  <key>CFBundleIdentifier</key><string>@BUNDLE_ID@</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleVersion</key><string>@BUILD@</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>Loca</string>
+  <key>CFBundleIconFile</key><string>loca</string>
+  <key>LSMinimumSystemVersion</key><string>@MIN_MACOS@</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>MIT License</string>
+  <!-- The window shows the server on http://127.0.0.1; without this App
+       Transport Security refuses the plain-http load. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
+  <!-- Shown when the agent first touches a protected folder in a project. -->
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Loca reads and edits files in the projects you open.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Loca reads and edits files in the projects you open.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Loca reads and edits files in the projects you open.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Loca reads and edits files in the projects you open.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>Loca reads and edits files in the projects you open.</string>
+</dict>
+</plist>

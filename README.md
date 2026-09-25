@@ -21,8 +21,31 @@ Download a model once, then run `loca` in any project.
 
 ## Install
 
-You'll need a Mac with **Apple Silicon** (M1–M4), **Python 3.10+**, and a few GB of free
-disk for a model.
+You'll need a Mac with **Apple Silicon** (M1 or later) and a few GB of free disk for a model.
+
+### The installer (recommended)
+
+Download **`Loca-<version>.pkg`** from the
+[latest release](https://github.com/umangchaudhry/Loca/releases/latest) and open it. It
+installs:
+
+- **Loca.app** in Applications — the chat window, with projects, history and model downloads.
+- **the `loca` command** for your terminal (`/usr/local/bin/loca`).
+
+Both share one bundled Python and the local model engine, so there is nothing else to
+install. Then either open Loca from Applications, or in a terminal:
+
+```bash
+loca --init   # detects your RAM, downloads the right models, sizes context to fit
+loca          # run Loca in the current folder
+```
+
+The installer needs macOS 13 or later. To remove it later: delete `/Applications/Loca.app`
+and `/usr/local/bin/loca` (and `~/.loca` for your models and history).
+
+### From source
+
+For hacking on Loca itself. Needs **Python 3.10+**.
 
 ```bash
 git clone https://github.com/umangchaudhry/Loca.git && cd Loca
@@ -44,7 +67,10 @@ loca          # run Loca in the current folder
 To choose manually instead, use `loca --pull <name>` (see the table below).
 
 > To remove Loca later: delete the repo, the `~/.loca` folder, the `~/.config/loca` config
-> folder, and `~/.local/bin/loca`.
+> folder, and `~/.local/bin/loca`. If you also have the installer's `loca`, whichever of
+> `~/.local/bin` and `/usr/local/bin` comes first on your `PATH` wins.
+>
+> Building the installer yourself: see [`packaging/README.md`](packaging/README.md).
 
 ---
 
@@ -153,16 +179,16 @@ exits — handy in scripts.
 
 ---
 
-## A browser UI (optional)
+## The app / browser UI
 
-Loca ships a siloed web front end for the same agent — projects and chat history
-in a sidebar, live context/memory/sub-agent panels, and the same prompt with
-slash commands. It adds no dependencies: standard-library HTTP, three static
-files, no build step.
+Loca.app is a web front end for the same agent, in a native window — projects and chat
+history in a sidebar, live context/memory/sub-agent panels, and the same prompt with
+slash commands. It adds no dependencies: standard-library HTTP, three static files, no
+build step. From a source checkout, run it in your browser:
 
 ```bash
 ./webui/loca-ui                # open it in your browser
-./webui/mac/install.sh         # or build ~/Applications/Loca.app to double-click
+./webui/mac/install.sh         # or a dev Loca.app that runs this checkout
 ```
 
 See [`webui/README.md`](webui/README.md). The CLI is unaffected — `localagent`

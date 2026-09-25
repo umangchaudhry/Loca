@@ -351,6 +351,8 @@ def _apply_env(data: dict[str, Any]) -> dict[str, Any]:
         "LOCA_SKILLS_DIR": "skills_dir",
         "LOCA_MEMORY_FILE": "memory_file",
         "LOCA_SEARCH_PROVIDER": "search_provider",
+        # Set by the Mac app's launchers to the llama-server bundled inside it.
+        "LOCA_LLAMA_SERVER_BIN": "llama_server_bin",
     }
     for env_key, field_name in env_map.items():
         val = os.environ.get(env_key)

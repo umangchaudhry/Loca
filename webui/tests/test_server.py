@@ -480,6 +480,24 @@ def test_a_server_nobody_has_opened_yet_waits(server):
     assert app.stopping is False and manager.shutdowns == 0
 
 
+def test_exit_with_parent_stops_an_orphaned_server(server, monkeypatch):
+    """The Mac app runs the server with --linger, so no closed tab will stop it;
+    if the app dies without signalling (a crash), the orphan must stop itself."""
+    import webui.server as server_mod
+
+    port, _, _, manager = server
+    app = _current_app(port)
+    parent = [4242]
+    monkeypatch.setattr(server_mod.os, "getppid", lambda: parent[0])
+    server_mod._watch_parent(app, interval=0.02)
+    import time
+
+    time.sleep(0.2)
+    assert app.stopping is False
+    parent[0] = 1  # re-parented to launchd
+    assert _wait(lambda: manager.shutdowns == 1)
+
+
 def _current_app(port):
     # The fixture keeps the app on the server object; reach it the same way.
     for server_obj in _LIVE_SERVERS:
