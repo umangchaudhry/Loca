@@ -503,3 +503,42 @@ def test_reap_never_kills_a_living_owners_server(tmp_path, monkeypatch):
 
     assert killed == []
     assert f.exists()  # still that instance's server; its file stays
+
+
+def test_reap_takes_ownership_of_a_server_this_process_started(tmp_path, monkeypatch):
+    """The web UI keeps models loaded across a workspace switch, and the next
+    session adopts them. Its owner pid is still alive — it is this process — but
+    the manager that spawned it is gone, so the new one must own it or nobody can
+    unload it (and the arbiter would "evict" it without freeing any memory)."""
+    spec = _spec(tmp_path, "big.gguf", ctx=8192)
+    mgr = _mgr(Config(models={"large": spec}, default_tier="large"), tmp_path)
+    monkeypatch.setattr(servers, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(mgr, "_process_command", lambda pid: f"llama-server -m {spec.gguf}")
+    monkeypatch.setattr(mgr, "_healthy", lambda port: True)
+    monkeypatch.setattr(mgr, "_props", lambda port: {"model_path": spec.gguf})
+    _run_file(mgr, 9006, gguf=spec.gguf, owner=servers.os.getpid())
+
+    assert mgr.reap_or_adopt() == ["large"]
+    assert mgr._servers["large"].owned
+
+
+def test_arbiter_never_evicts_a_server_it_does_not_own(tmp_path, monkeypatch):
+    """Evicting an unowned server only forgot it — the process kept its memory —
+    so the spawn that followed ran Metal out of memory ("Compute error")."""
+    monkeypatch.setattr(servers.subprocess, "Popen", lambda *a, **k: _FakeProc())
+    _health_ok(monkeypatch)
+    _fixed_budget(monkeypatch, 4 * _GB)  # fits one ~3.6GB server, not two
+    mgr = _mgr(Config(default_tier="small"), tmp_path)
+    killed = []
+    monkeypatch.setattr(servers.os, "kill", lambda pid, sig: killed.append(pid))
+
+    mgr.ensure("large", _spec(tmp_path, "big.gguf", ctx=8192))
+    foreign = mgr._servers["large"]
+    foreign.owned = False  # another live Loca's server, adopted for use only
+    foreign.last_used = time.monotonic() - 600
+
+    with pytest.raises(RuntimeError, match="Not enough memory"):
+        mgr.start("vision", _spec(tmp_path, "vl.gguf", ctx=8192))
+
+    assert mgr._servers["large"] is foreign and foreign.proc.poll() is None
+    assert "vision" not in mgr._servers

@@ -239,7 +239,9 @@ class LlamaServerManager:
         """The memory arbiter. Decide, BEFORE any spawn, whether this server fits
         beside what is already resident: (a) evict an idle non-default tier (LRU),
         (b) shrink the incoming context to what fits, (c) refuse with a clear
-        error. The default tier always proceeds — it would load on first use
+        error. Servers we don't own (another live Loca's) are never victims:
+        "evicting" one would only forget it while its memory stayed in use, and
+        the spawn that follows would run the GPU out of memory. The default tier always proceeds — it would load on first use
         anyway. Returns (possibly ctx-reduced copy of spec, estimated bytes)."""
         budget = hardware.gpu_budget_bytes()
         ctx = spec.ctx or _DEFAULT_CTX
@@ -259,6 +261,7 @@ class LlamaServerManager:
                 (t, s)
                 for t, s in self._servers.items()
                 if t not in (tier, default)
+                and s.owned
                 and s.alive()
                 and s.ready.is_set()
                 and now - s.last_used > self.idle_evict_seconds
@@ -277,7 +280,7 @@ class LlamaServerManager:
             (
                 (t, s)
                 for t, s in self._servers.items()
-                if t not in (tier, default) and s.alive()
+                if t not in (tier, default) and s.owned and s.alive()
             ),
             key=lambda item: item[1].last_used,
         ):
@@ -318,7 +321,7 @@ class LlamaServerManager:
         # thing left, and it reloads on its next use — where refusing would leave the
         # requested tier permanently unreachable on this machine.
         for t, s in list(self._servers.items()):
-            if t == tier or not s.alive():
+            if t == tier or not s.owned or not s.alive():
                 continue
             self._evict_locked(
                 t, s, reason=f"'{tier}' was requested and nothing else can be freed"
@@ -469,6 +472,10 @@ class LlamaServerManager:
                 continue
             owner = int(info.get("owner") or 0)
             owner_alive = bool(owner) and _pid_alive(owner)
+            # A server this same process started (the web UI's previous session,
+            # kept loaded across a workspace switch) is handed over, not borrowed:
+            # its old manager is gone, so if we don't own it nobody can unload it.
+            handed_over = owner == os.getpid()
             if self._healthy(port):
                 model_path = str(self._props(port).get("model_path") or "")
                 tier = next(
@@ -490,7 +497,7 @@ class LlamaServerManager:
                         effective_ctx=int(info.get("ctx") or 0),
                         est_bytes=self._cost_of(specs[tier], int(info.get("ctx") or 0)),
                         adopted=True,
-                        owned=not owner_alive,
+                        owned=handed_over or not owner_alive,
                     )
                     server.ready.set()
                     with self._lock:
@@ -504,7 +511,7 @@ class LlamaServerManager:
                         f"port {port} — no reload needed)[/dim]"
                     )
                     continue
-            if owner_alive:
+            if owner_alive and not handed_over:
                 continue  # another Loca is (still) responsible for it; leave it be
             # A confirmed llama-server with no living owner and no use to us: reap.
             try:
