@@ -12,6 +12,7 @@ from rich.console import Console
 
 from localagent.tools import web
 from localagent.tools import agents as ag
+import localagent.permissions as perms
 import localagent.repl as repl
 
 
@@ -205,7 +206,16 @@ def test_ask_user_refuses_in_subagent():
 
 def test_ask_user_non_interactive(monkeypatch):
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(perms, "ANSWERS_WITHOUT_TTY", False)
     assert "non-interactive" in ag._ask_user({"question": "q"}, make_ctx())
+
+
+def test_ask_user_asks_a_front_end_that_answers_without_a_terminal(monkeypatch):
+    """The Mac app's web server runs under nohup: no TTY, but the browser answers."""
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(perms, "ANSWERS_WITHOUT_TTY", True)
+    monkeypatch.setattr(ag.Prompt, "ask", lambda *a, **k: "from the browser")
+    assert ag._ask_user({"question": "q"}, make_ctx()) == "The user answered: from the browser"
 
 
 def test_ask_user_free_text(monkeypatch):

@@ -40,7 +40,7 @@ class Looping:
         self.delay = delay
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         self.calls += 1
         if self.delay:
             time.sleep(self.delay)  # stand in for a real generation
@@ -54,7 +54,7 @@ class Answering:
         self.answer = answer
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         return _msg(content=self.answer)
 
 
@@ -162,7 +162,7 @@ def test_a_step_exhausted_subagent_is_labelled_incomplete(make_agent):
 
     result = _sub(agent).run("do something endless")
 
-    assert "[incomplete: hit the" in result
+    assert "[incomplete: this turn reached its" in result and "step limit" in result
     assert "list_dir" in result  # with the activity it managed
 
 
@@ -176,7 +176,7 @@ def test_an_empty_subagent_report_is_replaced_by_its_activity(make_agent):
             self.calls = 0
 
         def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-                 max_tokens=None):
+                 max_tokens=None, on_progress=None):
             self.calls += 1
             if self.calls == 1:
                 return _msg(tool_calls=[_tc("list_dir", {})])

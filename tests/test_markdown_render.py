@@ -16,7 +16,7 @@ class FakeClient:
         self.content = content
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         return _msg(content=self.content)
 
 

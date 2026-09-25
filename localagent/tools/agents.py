@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import sys
 from typing import Any
 
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.text import Text
 
+from ..permissions import can_ask_user
 from .base import Tool, ToolContext
 
 
@@ -105,7 +105,7 @@ def _present_plan(args: dict[str, Any], ctx: ToolContext) -> str:
     # mentioning "[/yellow]" would raise instead of reaching the user.
     ctx.console.print(Panel(Text(plan), title="Proposed plan", border_style="green"))
     core = ctx.core
-    if not sys.stdin.isatty():
+    if not can_ask_user():
         return (
             "Plan presented (non-interactive session). Not auto-executing — the user "
             "will review. Stop here."
@@ -149,7 +149,7 @@ def _ask_user(args: dict[str, Any], ctx: ToolContext) -> str:
             "Error: sub-agents cannot ask the user questions. Make a reasonable "
             "assumption and finish the task autonomously."
         )
-    if not sys.stdin.isatty():
+    if not can_ask_user():
         return (
             "Cannot ask the user: this is a non-interactive session. Proceed with the "
             "most reasonable assumption and note it in your final answer."

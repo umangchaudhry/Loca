@@ -32,18 +32,20 @@ def builtins() -> list[dict[str, str]]:
             found.append({
                 "name": name.strip(),
                 "arg": (match.group(2) or "").replace("\\", ""),
-                "desc": match.group(3).strip(),
+                "desc": match.group(3).strip().replace("\\[", "["),
                 "kind": "builtin",
             })
     return found
 
 
-def catalogue(skills: Any = None, commands: Any = None) -> list[dict[str, str]]:
+def catalogue(
+    skills: Any = None, commands: Any = None, mcp: Any = None
+) -> list[dict[str, str]]:
     """Every slash command the prompt should complete.
 
-    ``skills``/``commands`` are a session's managers when there is one; without
-    them the global layer is loaded, so the home prompt still completes the
-    skills installed under ``~/.loca``."""
+    ``skills``/``commands``/``mcp`` are a session's managers when there is one;
+    without them the global layer is loaded, so the home prompt still completes
+    the skills installed under ``~/.loca``."""
     if skills is None and commands is None:
         skills, commands = _global_layers()
     found = builtins()
@@ -58,6 +60,14 @@ def catalogue(skills: Any = None, commands: Any = None) -> list[dict[str, str]]:
                 "name": f"/{command.name}", "arg": "", "kind": "command",
                 "desc": (command.description or "")[:120],
             })
+        taken = {entry["name"] for entry in found}
+        for name in mcp.prompt_names() if mcp else []:
+            if f"/{name}" not in taken:  # as in the CLI, commands win a clash
+                args = mcp.prompt_arguments(name)
+                found.append({
+                    "name": f"/{name}", "kind": "mcp", "desc": "MCP prompt",
+                    "arg": " ".join(f"[{a}]" for a in args),
+                })
     except Exception:
         pass  # a malformed skill file must not cost the prompt its completion
     return found

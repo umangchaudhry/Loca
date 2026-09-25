@@ -98,6 +98,14 @@ def test_markup_is_stripped_and_kept_as_a_tone(bus):
     ]
 
 
+def test_a_highlighted_value_does_not_tone_the_whole_line(bus):
+    console = EventConsole(bus)
+    console.print("Effort set to [yellow]high[/yellow].")
+    console.print("\n[yellow]⎿ Interrupted.[/yellow]")
+
+    assert [e["tone"] for e in events(bus, "line")] == ["plain", "warn"]
+
+
 def test_untrusted_text_never_raises_a_markup_error(bus):
     """The CLI's markup-safety rule has a counterpart here: a stray '[/INST]' in
     model output must not take the stream down."""

@@ -121,6 +121,41 @@ def _normalize_message(
     )
 
 
+def _safe_progress(on_progress: Callable[[dict[str, Any]], None], event: dict[str, Any]) -> None:
+    # A display callback must never break the request it is describing.
+    try:
+        on_progress(event)
+    except Exception:
+        pass
+
+
+def _report_progress(chunk: Any, on_progress: Callable[[dict[str, Any]], None]) -> None:
+    """Forward llama.cpp's non-standard ``prompt_progress`` / ``timings`` fields."""
+    extra = getattr(chunk, "model_extra", None) or {}
+    prog = extra.get("prompt_progress")
+    if isinstance(prog, dict):
+        try:
+            # ``processed`` counts the cached prefix too; only the rest is work.
+            cache = int(prog.get("cache") or 0)
+            total = int(prog.get("total") or 0) - cache
+            done = int(prog.get("processed") or 0) - cache
+        except (TypeError, ValueError):
+            return
+        if total > 0:
+            _safe_progress(
+                on_progress,
+                {"kind": "prefill", "done": max(0, min(done, total)), "total": total},
+            )
+    timings = extra.get("timings")
+    if isinstance(timings, dict):
+        _safe_progress(
+            on_progress,
+            {"kind": "timings", "prompt_tps": timings.get("prompt_per_second"),
+             "gen_tps": timings.get("predicted_per_second"),
+             "gen_tokens": timings.get("predicted_n")},
+        )
+
+
 class LLMClient:
     def __init__(
         self,
@@ -208,6 +243,7 @@ class LLMClient:
         on_text: Callable[[str, bool], None] | None = None,
         reasoning: dict[str, Any] | None = None,
         max_tokens: int | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> Any:
         """Send a chat completion request; return the first choice's message.
 
@@ -218,6 +254,8 @@ class LLMClient:
         (llama.cpp feeds these to the chat template); they're merged into the body.
         ``max_tokens`` overrides the client default for this request (the agent scales
         it by effort — effort can change mid-session, so it can't be baked in here).
+        ``on_progress(event)`` hears about the parts of a streamed response that are
+        not text: see :meth:`_stream_once` for the events.
         """
         kwargs: dict[str, Any] = {
             "model": self.resolve_model(),
@@ -247,16 +285,26 @@ class LLMClient:
             # llama.cpp reports usage on the final streamed chunk when asked; other
             # OpenAI-compatible servers may reject the option, so it is opt-in per tier.
             kwargs["stream_options"] = {"include_usage": True}
-        return self._chat_streaming(kwargs, on_text)
+            if on_progress:
+                # llama.cpp only: stream prompt-processing progress. On a long
+                # context the server can spend a minute reading new tool output
+                # before the first token, and without this that minute is silent.
+                kwargs.setdefault("extra_body", {})["return_progress"] = True
+        return self._chat_streaming(kwargs, on_text, on_progress)
 
-    def _chat_streaming(self, kwargs: dict[str, Any], on_text: Callable[[str, bool], None] | None) -> Any:
+    def _chat_streaming(
+        self,
+        kwargs: dict[str, Any],
+        on_text: Callable[[str, bool], None] | None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> Any:
         """Stream a response, retrying transient failures that happen *before* any
         text is shown. Once tokens have been emitted to ``on_text``, a later failure
         is re-raised rather than retried, so the user never sees duplicated output."""
         for attempt in range(self.max_retries + 1):
             emitted = {"v": False}
             try:
-                return self._stream_once(kwargs, on_text, emitted)
+                return self._stream_once(kwargs, on_text, emitted, on_progress)
             except Exception as exc:
                 if emitted["v"] or attempt >= self.max_retries or not _is_transient(exc):
                     raise
@@ -267,7 +315,21 @@ class LLMClient:
         kwargs: dict[str, Any],
         on_text: Callable[[str, bool], None] | None,
         emitted: dict[str, bool],
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> Any:
+        """One streamed request. Besides text, ``on_progress`` receives:
+
+        * ``{"kind": "prefill", "done": n, "total": n}`` — prompt tokens read so far,
+          counting only the part not already in the server's cache;
+        * ``{"kind": "tool", "index": i, "name": str, "chars": n}`` — a tool call
+          being written (its arguments never reach ``on_text``, and a whole-file
+          write can take minutes to generate);
+        * ``{"kind": "timings", "prompt_tps": x, "gen_tps": y}`` — the server's
+          measured speeds for this request.
+
+        Progress is display-only, so it never counts as emitted output: a retry
+        after it is still safe.
+        """
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         calls: dict[int, dict[str, str]] = {}
@@ -302,6 +364,8 @@ class LLMClient:
             chunk_usage = _usage_of(chunk)
             if chunk_usage is not None:
                 usage = chunk_usage  # final chunk when stream_options asked for it
+            if on_progress:
+                _report_progress(chunk, on_progress)
             if not chunk.choices:
                 continue
             fr = getattr(chunk.choices[0], "finish_reason", None)
@@ -326,6 +390,12 @@ class LLMClient:
                         slot["name"] += fn.name
                     if fn.arguments:
                         slot["args"] += fn.arguments
+                if on_progress:
+                    _safe_progress(
+                        on_progress,
+                        {"kind": "tool", "index": tc.index, "name": slot["name"],
+                         "chars": len(slot["args"])},
+                    )
 
         tool_calls = [
             SimpleNamespace(

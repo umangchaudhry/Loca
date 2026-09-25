@@ -81,7 +81,7 @@ class FakeClient:
         self.seen_max_tokens = []
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         self.seen_max_tokens.append(max_tokens)
         item = self.scripted[min(self.calls, len(self.scripted) - 1)]
         self.calls += 1

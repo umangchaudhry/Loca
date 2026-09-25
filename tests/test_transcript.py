@@ -57,7 +57,7 @@ class FakeClient:
         self.windows = []
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         self.windows.append([dict(m) for m in messages])
         msg = self.scripted[min(self.i, len(self.scripted) - 1)]
         self.i += 1

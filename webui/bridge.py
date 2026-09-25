@@ -46,8 +46,12 @@ _TONES = (
 
 
 def _tone_of(markup: str) -> str:
+    """The tone of a line whose markup opens with a style. A style that starts
+    mid-line only highlights a value ("Effort set to [yellow]high[/yellow]."), and
+    colouring the whole line by it made every confirmation look like a warning."""
+    head = markup.lstrip()
     for token, tone in _TONES:
-        if token in markup:
+        if head.startswith(token):
             return tone
     return "plain"
 
@@ -437,28 +441,8 @@ class PromptChannel:
             return list(self._pending)
 
 
-class _AlwaysTTY:
-    """stdin stand-in for the permission ask.
-
-    ``PermissionManager._decide`` auto-denies when stdin is not a terminal — right
-    for a piped CLI, wrong here, where the terminal the answer comes from is a
-    browser. Swapped in only around that one call, and only when there is no real
-    terminal; nothing else in this process reads stdin."""
-
-    def __init__(self, real: Any):
-        self._real = real
-
-    def isatty(self) -> bool:
-        return True
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._real, name)
-
-
 def install_patches(prompts: PromptChannel) -> None:
     """Point Loca's interactive call sites at the browser. Idempotent."""
-    import sys
-
     from rich.prompt import Confirm, Prompt
 
     from localagent import permissions as perms
@@ -496,19 +480,17 @@ def install_patches(prompts: PromptChannel) -> None:
 
     def decide(self: Any, message: str, rule: str | None = None) -> tuple[bool, str | None]:
         prompts.set_context(_plain(message))
-        real_stdin = sys.stdin
-        swapped = not (hasattr(real_stdin, "isatty") and real_stdin.isatty())
-        if swapped:
-            sys.stdin = _AlwaysTTY(real_stdin)  # type: ignore[assignment]
         try:
             return original_decide(self, message, rule)
         finally:
-            if swapped:
-                sys.stdin = real_stdin  # type: ignore[assignment]
             prompts.set_context(None)
 
     repl.select = select  # type: ignore[assignment]
     Prompt.ask = classmethod(lambda cls, prompt="", **kw: prompt_ask(prompt, **kw))  # type: ignore[assignment]
     Confirm.ask = classmethod(lambda cls, prompt="", **kw: confirm_ask(prompt, **kw))  # type: ignore[assignment]
     perms.PermissionManager._decide = decide  # type: ignore[method-assign]
+    # Every ask — permissions, plan approval, ask_user — is answered in the
+    # browser, and the Mac app's server has no terminal at all (it runs under
+    # nohup), so "no TTY" must not mean "nobody to ask".
+    perms.ANSWERS_WITHOUT_TTY = True
     repl._webui_patched = True

@@ -210,6 +210,35 @@ class UiSession:
         self.bus.publish("state", state=self.state())
         return message
 
+    def _resume_command(self, rest: list[str]) -> None:
+        """``/resume`` typed in the browser. The CLI's handler swaps the history in
+        place, which here left the old rows on screen and the next autosave aimed
+        at the wrong file — so it resolves the target and goes through resume()."""
+        arg = rest[0].strip() if rest else ""
+        if arg:
+            target = sessions._path(arg)
+            if not target.is_file():
+                self.bus.publish(
+                    "line", text=f"Resume failed: no saved session named {arg!r}.", tone="error"
+                )
+                return
+        else:
+            found = sessions.entries(self.agent.workspace)
+            if not found:
+                self.bus.publish("line", text="No saved conversations yet.", tone="muted")
+                return
+            labels = [
+                f"{e['saved_at'] or '?'} · {e['messages']} msgs · {e['preview']}" for e in found[:20]
+            ]
+            choice = repl.select(self.console, "Resume which conversation?", labels)
+            if choice is None:
+                return
+            target = Path(found[choice]["path"])
+        try:
+            self.resume(str(target))
+        except Exception as exc:
+            self.bus.publish("line", text=f"Resume failed: {exc}", tone="error")
+
     def transcript(self, limit: int = 500) -> list[dict[str, Any]]:
         """The stored conversation, as the browser draws it."""
         rows: list[dict[str, Any]] = []
@@ -461,6 +490,11 @@ class UiSession:
                 pass
             self.refresh_commands()  # a turn may have added a skill or command
             self.bus.publish("turn_end", state=self.state())
+            # As in the terminal: a local turn can take minutes, so a finished one
+            # is announced (the page flashes its tab title) for a user who looked away.
+            started, self._turn_started = self._turn_started, 0.0
+            if getattr(self.config, "bell", True) and started and time.monotonic() - started > 3:
+                self.console.bell()
 
     def _run_one(self, line: str) -> None:
         run = None
@@ -469,6 +503,16 @@ class UiSession:
             # the old one is kept, and the view starts over rather than growing
             # a "Conversation cleared." line under the chat it did not clear.
             self._clear(archive=True)
+            return
+        words = line.split()
+        if words[0].lower() == "/memory" and words[1:2] == ["edit"]:
+            # The terminal opens $EDITOR; here that would be an editor on the
+            # server's terminal, so the browser's own instructions sheet opens.
+            scope = "global" if "global" in words[2:] else "project"
+            self.bus.publish("open_instructions", scope=scope)
+            return
+        if line.split(maxsplit=1)[0].lower() == "/resume":
+            self._resume_command(line.split(maxsplit=1)[1:])
             return
         if line.startswith("/"):
             outcome = loca_cli._slash(self.agent, line)
@@ -504,11 +548,13 @@ class UiSession:
             # How agent.request_cancel() unwinds the main runner.
             self.bus.publish("line", text="(turn cancelled)", tone="warn")
         finally:
-            repl.TURN.phase = ""
+            repl.turn_phase("")
 
     # -- slash-command catalogue -----------------------------------------
     def refresh_commands(self) -> None:
-        found = catalog.catalogue(self.agent.skills, self.agent.commands)
+        found = catalog.catalogue(
+            self.agent.skills, self.agent.commands, getattr(self.agent, "mcp", None)
+        )
         with self._lock:
             self._commands = found
 
@@ -619,6 +665,13 @@ class UiSession:
             "queued": len(self._queue),
             "messages": len(agent.main.messages) - 1,
             "phase": repl.TURN.phase,
+            # The CLI toolbar's wording, so both front ends tell the same story.
+            "label": repl.turn_label() if self._busy else "",
+            "prefill": list(repl.TURN.prefill) if repl.TURN.prefill else None,
+            "tool": repl.TURN.tool,
+            "tool_chars": repl.TURN.tool_chars,
+            "gen_tps": repl.TURN.gen_tps,
+            "prompt_tps": repl.TURN.prompt_tps,
             "elapsed": round(max(0.0, time.monotonic() - repl.TURN.started), 1)
             if repl.TURN.started and self._busy
             else 0.0,
@@ -645,7 +698,7 @@ class UiSession:
         while not self._stopping:
             state = self.state()
             digest = (
-                state["busy"], state["phase"], int(state["elapsed"]), state["tokens"],
+                state["busy"], state["label"], int(state["elapsed"]), state["tokens"],
                 state["context_pct"], state["mode"], state["effort"], state["tier"],
                 len(state["todos"]), tuple(t["warm"] for t in state["tiers"]),
                 len(state["files"]), len(state["lanes"]),

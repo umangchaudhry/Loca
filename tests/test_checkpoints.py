@@ -408,7 +408,7 @@ class _EditingClient:
         self.path, self.content, self.i = path, content, 0
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         self.i += 1
         if self.i == 1:
             import json as _json

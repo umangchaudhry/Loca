@@ -29,7 +29,7 @@ from .hooks import HookManager
 from .llm import ModelRegistry, reasoning_content_of
 from .mdstream import MarkdownStream
 from .mcp import MCPManager
-from .permissions import PermissionManager
+from .permissions import PermissionManager, can_ask_user
 from .prompts import build_named_subagent_prompt, build_subagent_prompt, build_system_prompt
 from .reasoning import ReasoningFilter, strip_reasoning, strip_reasoning_tags
 from .routing import Router
@@ -49,6 +49,21 @@ MAX_API_RECOVERIES = 2
 MAX_EMPTY_NUDGES = 1
 # How many times a turn may restart a dead model server and retry the same step.
 MAX_SERVER_RECOVERIES = 1
+# A model repeating one exact tool call is stuck, not working. At the first count
+# it is told so; at the second the turn ends (with a summary) — the step budget is
+# a check-in rather than a wall now, so this is what stops a real runaway.
+REPEAT_NUDGE_AT = 3
+REPEAT_STOP_AT = 6
+# Tools whose whole job is to be asked again until something changes.
+POLLING_TOOLS = frozenset({"check_background"})
+# Sentinel step budget for "keep going, don't ask again this turn".
+UNLIMITED_STEPS = 10**9
+
+WRAP_UP_PROMPT = (
+    "[Loca] {reason}. Do not call any tools now. Reply to the user with a short "
+    "progress report: what is done, what remains, and the next step you would "
+    "take — so they can tell you to continue."
+)
 
 # Starting guess for characters-per-token, refined per tier from server usage
 # stats (Agent.chars_per_token). Prose runs ~4; code and diffs run denser.
@@ -447,11 +462,26 @@ class AgentRunner:
         schemas = self.core.registry.schemas(self.allowed_tools)
         schema_chars = len(json.dumps(schemas))
 
-        for _ in range(max_steps):
+        # The step budget used to end the turn outright, mid-task, leaving a bare
+        # "(stopped)" — a long task needed "continue" typed every 25-38 steps. Now
+        # an interactive turn checks in and carries on; only a turn nobody can be
+        # asked about (``loca -p``, a sub-agent) stops, and then with a summary.
+        budget = max_steps
+        steps = 0
+        repeat = {"sig": None, "count": 0}
+        stop_reason = ""
+        while True:
             if self.core.cancel.is_set():
                 if self._is_sub:
                     return self._partial("[cancelled by the user]")
                 raise KeyboardInterrupt
+            if steps >= budget:
+                extra = self._step_budget_reached(steps, max_steps)
+                if not extra:
+                    stop_reason = f"This turn reached its {steps}-step limit"
+                    break
+                budget = UNLIMITED_STEPS if extra >= UNLIMITED_STEPS else budget + extra
+            steps += 1
             if not self._is_sub:
                 self._absorb_steering()
             self.steps_used += 1
@@ -496,17 +526,27 @@ class AgentRunner:
                     open_line["v"] = False
                     console.print()
 
+            def _relabel_spinner() -> None:
+                if spinner is not None and not _stopped["v"]:
+                    label = _repl.turn_label()
+                    spinner.update(f"[dim]✻ {safe(label[:1].upper() + label[1:])}…[/dim]")
+
             on_text = None
+            on_progress = None
             rf: ReasoningFilter | None = None
             if streaming:
                 rf = ReasoningFilter()
 
                 def on_text(delta: str, is_reasoning: bool = False, _rf: ReasoningFilter = rf) -> None:
-                    _stop_spinner()  # first token (thinking or output) → drop the spinner
                     if not self._is_sub:
                         _repl.turn_tokens(max(1, len(delta) // 4))
-                        if not is_reasoning:
-                            _repl.turn_phase("writing")
+                        phase = "thinking" if is_reasoning else "writing"
+                        if _repl.TURN.phase != phase:
+                            _repl.turn_phase(phase)
+                    if is_reasoning and not self.core.config.show_reasoning:
+                        _relabel_spinner()  # hidden thinking: keep the spinner honest
+                        return
+                    _stop_spinner()  # something is about to print → drop the spinner
                     if is_reasoning:  # the model's thinking, surfaced separately
                         if self.core.config.show_reasoning:
                             # Some templates leave the <think> markers in the reasoning
@@ -530,6 +570,14 @@ class AgentRunner:
                             console.print(text, end="", markup=False, highlight=False)
                             open_line["v"] = not text.endswith("\n")
 
+                if not self._is_sub:
+
+                    def on_progress(event: dict) -> None:
+                        # Prompt reading and tool-call writing stream no text, and
+                        # on a long context each can run for minutes.
+                        _repl.turn_progress(event)
+                        _relabel_spinner()
+
             window = self._window()
             # Clamp the cap to what actually fits in the model's context window:
             # ctx minus the prompt (~4 chars/token) minus a margin for the system
@@ -551,6 +599,7 @@ class AgentRunner:
                         on_text=on_text,
                         reasoning=reasoning,
                         max_tokens=max_tokens,
+                        on_progress=on_progress,
                     )
                 finally:
                     _stop_spinner()  # also stops on tool-only responses and on interrupt
@@ -783,14 +832,110 @@ class AgentRunner:
                         return self._partial("[cancelled by the user]")
                     raise KeyboardInterrupt
                 self._run_tool_call(tc)
+                count = self._note_repeat(tc, repeat)
+                if count >= REPEAT_STOP_AT:
+                    stop_reason = (
+                        f"You made the same {tc.function.name} call {count} times in a "
+                        "row, so the turn was stopped"
+                    )
+                    break
             self._drain_pending_media()
+            if stop_reason:
+                break
 
         self.incomplete = True
-        self._emit(f"[red]{self._prefix}Reached max tool-call steps.[/red]")
+        self._emit(
+            f"[yellow]{self._prefix}⎿ {safe(stop_reason)} — asking for a progress "
+            "summary.[/yellow]"
+        )
+        summary = self._wrap_up(stop_reason, render_markdown)
+        if summary:
+            self.final_text = summary
         if self._is_sub:
             # The parent must not read a partial result as a finished one.
-            return self._partial(f"[incomplete: hit the {max_steps}-step limit]")
-        return final_text or "(stopped: reached max steps)"
+            return self._partial(f"[incomplete: {stop_reason.lower()}]")
+        return summary or final_text or f"(stopped: {stop_reason.lower()})"
+
+    def _step_budget_reached(self, used: int, chunk: int) -> int:
+        """How many more steps the user grants when the budget runs out: ``chunk``,
+        UNLIMITED_STEPS, or 0 to stop. Only the main agent asks, and only when
+        someone can answer (a terminal, or the browser)."""
+        if self._is_sub or not can_ask_user():
+            return 0
+        from . import repl as _repl
+
+        options = [
+            f"Keep going (check in again after {chunk} more steps)",
+            "Keep going — don't ask again this turn",
+            "Stop and summarize progress",
+        ]
+        with _repl.suspend_interrupt():
+            choice = _repl.select(
+                self.core.console,
+                f"This turn has used {used} tool-call steps. Keep going?",
+                options,
+            )
+        if choice == 0:
+            return chunk
+        if choice == 1:
+            return UNLIMITED_STEPS
+        return 0
+
+    def _note_repeat(self, tc: Any, repeat: dict[str, Any]) -> int:
+        """Count consecutive identical tool calls that got identical results; nudge
+        the model at the first threshold by appending a note to the result it is
+        about to read. The result is part of the match: re-running a command whose
+        output changes (a test run after an edit, a build) is progress, not a loop."""
+        if tc.function.name in POLLING_TOOLS:
+            repeat["sig"], repeat["count"] = None, 0
+            return 0
+        raw = tc.function.arguments or ""
+        try:
+            raw = json.dumps(json.loads(raw), sort_keys=True)
+        except (TypeError, ValueError):
+            pass
+        last = self.messages[-1] if self.messages else {}
+        result = last.get("content") if last.get("role") == "tool" else None
+        sig = (tc.function.name, raw, result if isinstance(result, str) else repr(result))
+        repeat["count"] = repeat["count"] + 1 if repeat["sig"] == sig else 1
+        repeat["sig"] = sig
+        if repeat["count"] == REPEAT_NUDGE_AT and last.get("role") == "tool":
+            if isinstance(last.get("content"), str):
+                last["content"] += (
+                    f"\n\n[Loca] You have now made this exact {tc.function.name} call "
+                    f"{REPEAT_NUDGE_AT} times in a row, and it will return the same "
+                    "result. Do something different: change the arguments, try another "
+                    "approach, or answer with what you have."
+                )
+        return repeat["count"]
+
+    def _wrap_up(self, reason: str, render_markdown: bool) -> str:
+        """One last request, with no tools, for a progress report — so a stopped
+        turn ends with what was done and what is left instead of "(stopped)"."""
+        self.messages.append({"role": "user", "content": WRAP_UP_PROMPT.format(reason=reason)})
+        if not self._is_sub:
+            from . import repl as _repl
+
+            _repl.turn_phase("summarizing")
+        try:
+            client = self.core.models.client(self.tier)
+            message = client.chat(self._window(), tools=None, stream=False)
+            text, _ = strip_reasoning(message.content)
+            text = strip_tool_call_text(text or "").strip()
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            text = ""
+        if not text:
+            self.messages.pop()  # no report: leave no dangling instruction behind
+            return ""
+        self.messages.append({"role": "assistant", "content": text})
+        if not self._is_sub and self.emit_answer:
+            if render_markdown:
+                self.core.console.print(Markdown(text))
+            else:
+                self.core.console.print(text, markup=False, highlight=False)
+        return text
 
     def _absorb_steering(self) -> bool:
         """Add any mid-turn messages to the conversation. True if there were any."""
@@ -829,7 +974,7 @@ class AgentRunner:
                 if not self._is_sub:
                     from . import repl as _repl
 
-                    _repl.turn_phase(name)
+                    _repl.turn_phase("running", tool=name)
                 pre = self.core.hooks.run(
                     "PreToolUse", tool_name=name, payload={"tool": name, "args": args}
                 )

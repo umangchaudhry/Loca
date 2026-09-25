@@ -178,7 +178,7 @@ for per-project settings. The common ones are
 OpenAI-compatible server (LM Studio, Ollama, …) instead of local files. Full reference in
 the [tech specs](docs/TECH_SPECS.md#configuration-reference).
 
-**Tuning for high effort & long tasks.** The defaults (`max_tokens = 8192`, `max_steps = 25`)
+**Tuning for high effort & long tasks.** The defaults (`max_tokens = 8192`, `max_steps = 100`)
 are sized for interactive coding. For long, multi-step jobs — large research / data-collection
 runs, sweeping refactors — raise them in `loca.toml`:
 
@@ -190,10 +190,13 @@ runs, sweeping refactors — raise them in `loca.toml`:
   and a tool call the server rejects because its JSON got truncated is fed back to the model
   to retry in smaller pieces (`write_file` supports `append` for exactly this). Raising
   `max_tokens` just avoids the extra round trips.
-- **`max_steps`** / **`subagent_max_steps`** cap tool calls per turn; raise them so a long
-  pipeline isn't stopped early. Or keep them low and let **sub-agents** fan the work out —
-  each gets its own step budget and a clean context, which also avoids one long turn
-  compacting away its own earlier results.
+- **`max_steps`** is when a turn checks in, not where it stops: after that many tool-call
+  steps (effort-scaled) Loca asks whether to keep going — in the terminal or the browser —
+  and carries on when told to. Only a turn nobody can be asked about (`loca -p`) stops there,
+  and it ends with a progress summary rather than mid-sentence. A model repeating the exact
+  same tool call is nudged after 3 in a row and stopped after 6. **`subagent_max_steps`** is
+  a hard cap per sub-agent; each gets its own budget and a clean context, which also avoids
+  one long turn compacting away its own earlier results.
 
 They're conservative by design: local inference is slow and smaller models can loop, so the
 caps bound latency and runaway turns. Raising them trades that margin for more autonomy.

@@ -102,6 +102,22 @@ def test_toolbar_renders_rule_then_info_line(make_agent):
     assert len(lines) == 2
     assert set(lines[0]) == {"─"}  # first line: the input area's bottom rule
     assert "mode: ask" in lines[1] and "shift+tab" in lines[1]  # info below it
+    assert "ctx " in lines[1] and "%" in lines[1]  # context fill, as in the web rail
+
+
+def test_toolbar_survives_a_tool_name_that_looks_like_markup(make_agent, monkeypatch):
+    """The working label carries a model-chosen tool name into prompt_toolkit HTML."""
+    from prompt_toolkit.formatted_text import to_formatted_text
+
+    agent = make_agent(permission_mode="ask")
+    session = repl.build_session(agent, agent.console)
+    monkeypatch.setattr(repl, "live_input_active", lambda: True)
+    repl.turn_begin()
+    repl.turn_progress({"kind": "tool", "index": 0, "name": "<b>x&y", "chars": 10})
+
+    text = "".join(t for _, t in to_formatted_text(session.bottom_toolbar()))
+
+    assert "writing <b>x&y" in text
 
 
 def test_prompt_area_closes_rule_on_interrupt():
