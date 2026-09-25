@@ -195,7 +195,7 @@ class _Client:
         self.windows = []
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         self.windows.append(messages)
         n = len(self.windows)
         if n < 6:
@@ -238,7 +238,7 @@ class _RecordingClient:
         self.windows: list[list[str]] = []
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         self.windows.append([repr(m) for m in messages])
         self.i += 1
         if self.i <= self.steps:

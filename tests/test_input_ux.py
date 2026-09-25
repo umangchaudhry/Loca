@@ -81,6 +81,49 @@ def test_turn_helpers_track_state():
     assert repl.TURN.started > 0
 
 
+def test_prompt_reading_shows_progress_then_hands_over_to_thinking():
+    repl.turn_begin()
+    repl.turn_progress({"kind": "prefill", "done": 1200, "total": 2621})
+
+    assert repl.TURN.phase == "reading"
+    assert repl.turn_label() == "reading 1.2k/2.6k tok"
+
+    repl.turn_progress({"kind": "prefill", "done": 2621, "total": 2621})
+
+    assert repl.TURN.phase == "thinking" and repl.TURN.prefill is None
+
+
+def test_a_tool_call_being_written_is_named_and_sized():
+    """The long silent stretch: a whole-file write streams no text for minutes."""
+    repl.turn_begin()
+    repl.turn_phase("thinking")
+    repl.turn_progress({"kind": "tool", "index": 0, "name": "run_shell", "chars": 40})
+    repl.turn_progress({"kind": "tool", "index": 0, "name": "run_shell", "chars": 3200})
+
+    assert repl.turn_label() == "writing run_shell · 3.2k chars"
+    assert repl.TURN.tokens == 800  # the arguments count as generated tokens
+
+    repl.turn_phase("running", tool="run_shell")
+
+    assert repl.turn_label() == "running run_shell"
+
+
+def test_the_servers_measured_speed_replaces_the_wall_clock_estimate():
+    repl.turn_begin()
+    repl.turn_tokens(60)
+    repl.turn_progress({"kind": "timings", "prompt_tps": 51.2, "gen_tps": 6.98, "gen_tokens": 207})
+    repl.TURN.started = 100.0
+
+    assert "7 tok/s" in repl.working_text(repl.TURN, now=103.0)
+
+
+def test_a_few_token_response_does_not_set_a_noisy_speed():
+    repl.turn_begin()
+    repl.turn_progress({"kind": "timings", "gen_tps": 1000000.0, "gen_tokens": 1})
+
+    assert repl.TURN.gen_tps is None
+
+
 # --- cancel keys -------------------------------------------------------------
 
 def test_ctrl_c_during_a_turn_cancels_instead_of_quitting(make_agent):

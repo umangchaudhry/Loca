@@ -274,7 +274,9 @@ approve.
   a reasoning model's thinking counts against `max_tokens` while effort raises the thinking
   budget (8192 tokens at `high`, uncapped at `max` — `localmodels.py`); a fixed cap would
   let the model think past its own output ceiling.
-- **Tuning for long tasks**: `max_steps` / `subagent_max_steps` cap tool calls per turn and
+- **Tuning for long tasks**: `max_steps` is the main agent's check-in interval (an interactive
+  turn asks to keep going; `loca -p` stops with a summary; identical repeated calls are nudged
+  at 3 and stopped at 6), `subagent_max_steps` caps each sub-agent, and
   `max_tokens` (default 8192, effort-scaled per request in `AgentRunner._run`, and clamped
   to the tier's context window minus the prompt — never asking for more output than fits)
   caps each completion. The caps bound latency and runaway loops — a limit, not a reservation — and
@@ -411,7 +413,7 @@ annotated reference for everything below.
 | `plan_mode` | `false` | Start read-only |
 | `stream` | `true` | Stream tokens |
 | `routing_mode` / `default_tier` / `router_tier` / `vision_tier` | manual / – | Tier selection |
-| `max_steps` / `subagent_max_steps` | 25 / 15 | Tool-call budget per turn |
+| `max_steps` / `subagent_max_steps` | 100 / 15 | Steps before the main agent checks in / sub-agent cap |
 | `max_subagent_depth` / `max_parallel_agents` | 2 / 4 | Sub-agent limits |
 | `shell_timeout` / `max_output_chars` | 120 / 16000 | Shell + output limits |
 | `llama_server_bin` / `llama_server_args` | `llama-server` / – | Managed-server binary + extra flags |

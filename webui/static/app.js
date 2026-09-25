@@ -104,7 +104,29 @@
     append(el("div", "line " + (tone || "muted"), text));
   }
 
+  // The silent stretches of a turn — the server reading new tool output, or the
+  // model writing a tool call's arguments — stream no text, and on a long
+  // context either can run for minutes. One quiet line at the foot of the stream
+  // says which it is, until real output takes its place.
+  let pendingEl = null;
+
+  function showPending(s) {
+    if (!(s && s.busy && s.label && (s.phase === "reading" || s.phase === "calling"))) {
+      clearPending();
+      return;
+    }
+    if (!pendingEl) pendingEl = el("div", "pending");
+    if (stream.lastElementChild !== pendingEl) append(pendingEl);
+    pendingEl.textContent = "✻ " + s.label;
+  }
+
+  function clearPending() {
+    if (pendingEl) pendingEl.remove();
+    pendingEl = null;
+  }
+
   function resetStream() {
+    pendingEl = null;
     stream.textContent = "";
     openingLine = null;
     answerEl = null;
@@ -597,6 +619,7 @@
   }
 
   function onDelta(text) {
+    clearPending();
     if (!answerEl) {
       answerEl = append(el("div", "answer cursor"));
       answerBuf = "";
@@ -628,6 +651,7 @@
   }
 
   function onReason(text) {
+    clearPending();
     if (!reasonEl) {
       reasonEl = append(el("details", "reason"));
       reasonEl.appendChild(el("summary", null, "✻ thinking"));
@@ -670,6 +694,7 @@
   }
 
   function onToolStart(ev) {
+    clearPending();
     const row = el("details", "tool");
     row.dataset.state = "run";
     row.id = "tool-" + ev.id;
@@ -773,6 +798,7 @@
     if (!s) return;
     currentState = s;
     busy = !!s.busy;
+    showPending(s);
     setWorkspace(s.workspace || "");
     document.title = busy ? "✻ Loca" : "Loca";
 
@@ -782,17 +808,21 @@
     $("settingsLabel").textContent = `${s.plan ? "plan" : s.mode} · ${s.effort}`;
     $("modelMore").textContent = current ? current.name : "—";
 
-    $("sPhase").textContent = busy ? s.phase || "working" : "idle";
+    const label = s.label || s.phase || "working";
+    $("sPhase").textContent = busy ? label : "idle";
     $("sElapsed").textContent = s.elapsed ? s.elapsed.toFixed(1) + "s" : "—";
-    $("sRate").textContent =
-      s.tokens && s.elapsed ? Math.round(s.tokens / Math.max(s.elapsed, 0.5)) + " tok/s" : "—";
+    // The server's measured generation speed when it reports one: tokens over
+    // the turn's wall time counts prompt reading and tool runs against it.
+    $("sRate").textContent = s.gen_tps ? Math.round(s.gen_tps) + " tok/s"
+      : s.tokens && s.elapsed ? Math.round(s.tokens / Math.max(s.elapsed, 0.5)) + " tok/s" : "—";
     $("sQueued").textContent = String(s.queued || 0);
     $("sReq").textContent = String((s.usage && s.usage.requests) || 0);
     $("sMsgs").textContent = String(s.messages || 0);
     $("sEffort").textContent = s.effort || "—";
     $("sMode").textContent = (s.plan ? "plan" : s.mode) || "—";
+    $("live").title = busy ? "Interrupt (esc)" : "";
     $("live").textContent = busy
-      ? `✻ ${s.phase || "working"} · ${Math.round(s.elapsed || 0)}s` +
+      ? `✻ ${label} · ${Math.round(s.elapsed || 0)}s` +
         (s.tokens ? ` · ${s.tokens} tok` : "")
       : "";
 
@@ -1272,16 +1302,22 @@
     });
   }
 
+  function cycleSetting(which) {
+    const now = settingsNow();
+    const list = which === "mode" ? [...(now.options.mode || []), "plan"]
+                                  : now.options.effort || [];
+    if (!list.length) return;
+    const next = list[(list.indexOf(now[which]) + 1) % list.length];
+    applySettings({ [which]: next });
+  }
+
   document.querySelectorAll("[data-cycle]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const which = btn.dataset.cycle;
-      const now = settingsNow();
-      const list = which === "mode" ? [...(now.options.mode || []), "plan"]
-                                    : now.options.effort || [];
-      if (!list.length) return;
-      const next = list[(list.indexOf(now[which]) + 1) % list.length];
-      applySettings({ [which]: next });
-    });
+    btn.addEventListener("click", () => cycleSetting(btn.dataset.cycle));
+  });
+
+  // The live status doubles as the stop control for a pointer; Esc is the key.
+  $("live").addEventListener("click", () => {
+    if (busy && mode === "work") post("/interrupt");
   });
 
   // ── folder / file picker ───────────────────────────────────────────
@@ -1461,6 +1497,7 @@
       case "prompt_done": dismissPrompt(ev.id); break;
       case "turn_begin": closeText(); break;
       case "turn_end":
+        clearPending();
         closeText();
         renderState(ev.state);
         refreshProjects();
@@ -1497,6 +1534,12 @@
         if (!modelsWrap.hidden) loadModels();
         break;
       case "bell": flashTitle(); break;
+      case "open_instructions":
+        // Replayed on every reconnect: only a request made just now opens it.
+        if (Date.now() / 1000 - (ev.t || 0) < 10) {
+          loadInstructions().then(() => openInstructions(ev.scope));
+        }
+        break;
       default: break;
     }
   }
@@ -1758,8 +1801,28 @@
   }, true);
 
   // ── the prompt ─────────────────────────────────────────────────────
-  const history = [];
-  let historyIndex = 0;
+  // Kept across reloads, as the terminal keeps ~/.loca/history.
+  const HISTORY_MAX = 200;
+  const history = (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("loca.history") || "[]");
+      return Array.isArray(saved) ? saved.filter((x) => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  })();
+  let historyIndex = history.length;
+
+  function remember(text) {
+    if (history[history.length - 1] !== text) history.push(text);
+    if (history.length > HISTORY_MAX) history.splice(0, history.length - HISTORY_MAX);
+    historyIndex = history.length;
+    try {
+      localStorage.setItem("loca.history", JSON.stringify(history));
+    } catch {
+      /* private window: history just lasts for this page */
+    }
+  }
 
   function attachPrompt({ input, palette, onSubmit, maxHeight, onType, attachRow }) {
     // Palette rows: `label`/`desc` to draw, `apply()` to take — it returns true
@@ -1958,8 +2021,7 @@
       // Lift the text out of the box for sending, leaving it empty.
       const text = input.value.trim();
       if (!text) return "";
-      history.push(text);
-      historyIndex = history.length;
+      remember(text);
       input.value = "";
       close();
       grow();
@@ -2024,6 +2086,11 @@
       if (e.key === "Escape" && mode === "work") {
         e.preventDefault();
         post("/interrupt");
+        return;
+      }
+      if (e.key === "Tab" && e.shiftKey && mode === "work") {
+        e.preventDefault(); // as in the terminal: shift+tab cycles the mode
+        cycleSetting("mode");
         return;
       }
       if (e.key === "ArrowUp" && input.selectionStart === 0 && history.length) {
@@ -2091,6 +2158,13 @@
       }
       if (!settingsWrap.hidden) {
         closeSettings();
+        return;
+      }
+      // Interrupting must not depend on where focus happens to be (the input
+      // handles its own Esc, and a modal prompt claims it first).
+      if (!e.defaultPrevented && !activePrompt && busy && mode === "work") {
+        e.preventDefault();
+        post("/interrupt");
         return;
       }
     }

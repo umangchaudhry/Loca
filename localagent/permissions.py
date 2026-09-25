@@ -126,6 +126,22 @@ class PermissionRules:
         return None
 
 
+
+# Whether anyone can answer a question right now. A piped CLI can't, so asks are
+# auto-denied; a front end that collects answers some other way (the web UI asks
+# in the browser, and its process has no terminal at all) sets this to True.
+ANSWERS_WITHOUT_TTY = False
+
+
+def can_ask_user() -> bool:
+    if ANSWERS_WITHOUT_TTY:
+        return True
+    try:
+        return bool(sys.stdin.isatty())
+    except Exception:  # closed or replaced stdin
+        return False
+
+
 class PermissionManager:
     def __init__(self, config: Config, console: Console, workspace: Path | None = None):
         self.config = config
@@ -338,7 +354,7 @@ class PermissionManager:
         Returning the user's own words on a denial matters more than it looks: tools
         pass the reason straight back to the model, so "no — use the makefile instead"
         redirects it, where a bare "Denied by user." just invites the same attempt."""
-        if not sys.stdin.isatty():
+        if not can_ask_user():
             self.console.print(
                 f"[yellow]{message}[/yellow]\n"
                 "[red]Auto-denied: no interactive terminal. Re-run with "

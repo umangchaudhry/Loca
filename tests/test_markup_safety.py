@@ -50,7 +50,7 @@ class FakeClient:
         self.i = 0
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         msg = self.scripted[min(self.i, len(self.scripted) - 1)]
         self.i += 1
         return msg
@@ -127,7 +127,7 @@ def test_panels_render_untrusted_text(make_agent, payload, monkeypatch):
     agent = make_agent()
     ctx = agent.registry.ctx
     ctx.console = _console()
-    monkeypatch.setattr(agent_tools.sys.stdin, "isatty", lambda: False, raising=False)
+    monkeypatch.setattr(agent_tools, "can_ask_user", lambda: False)
 
     assert "presented" in agent_tools._present_plan({"plan": f"1. fix {payload}"}, ctx)
     assert "non-interactive" in agent_tools._ask_user({"question": f"what about {payload}?"}, ctx)

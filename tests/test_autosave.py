@@ -26,7 +26,7 @@ class Scripted:
         self.answer = answer
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         return SimpleNamespace(content=self.answer, tool_calls=None, reasoning_content=None,
                                finish_reason=None, usage=None)
 

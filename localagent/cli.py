@@ -40,7 +40,7 @@ HELP = """\
   /model \\[name]    Set the model id of the current default tier
   /skills          List installed skills (run one with /<skill-name> \\[args])
   /tools           List enabled tools
-  /memory          Show the persistent project memory file
+  /memory \\[edit]   Show loaded memory files (/memory edit \\[global] opens $EDITOR)
   /commands        List user-defined slash commands (.loca/commands/*.md)
   /doctor          Diagnose model servers: memory, state, restarts, logs
   /mcp             List connected MCP servers and their tools
@@ -253,6 +253,53 @@ class PendingTurn:
         self.run = run
 
 
+def _memory_command(agent: Agent, arg: str) -> None:
+    """Show every memory layer the system prompt was built from, or edit one.
+
+    Showing only the project file hid the global one (and any ancestor's), which
+    the model was following all the same."""
+    from . import memory
+
+    project = Path(agent.config.memory_file)
+    if not project.is_absolute():
+        project = agent.workspace / project
+    words = arg.split()
+    if words and words[0] == "edit":
+        which = words[1] if len(words) > 1 else "project"
+        if which not in ("project", "global"):
+            console.print("[yellow]Usage: /memory edit \\[project|global][/yellow]")
+            return
+        target = memory.USER_MEMORY if which == "global" else project
+        _edit_file(target)
+        agent.refresh_system()  # memory is read when the system prompt is built
+        console.print(f"[dim](reloaded instructions from {safe(target)})[/dim]")
+        return
+    blocks = memory.load_memory_blocks(agent.workspace, agent.config.memory_file)
+    paths = [path for path, _ in blocks]
+    if not paths:
+        console.print(
+            f"[dim]No memory files. /memory edit creates {safe(project)}; "
+            "/memory edit global creates one for every project.[/dim]"
+        )
+        return
+    for path in paths:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        console.print(Panel(Text(text), title=str(path)))
+
+
+def _edit_file(path: Path) -> None:
+    import os
+    import shlex
+    import subprocess
+
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run([*shlex.split(editor), str(path)], check=False)
+    except (OSError, ValueError) as exc:
+        console.print(display.err_line(exc))
+
+
 def _slash(agent: Agent, line: str) -> bool | PendingTurn:
     """Handle a /command.
 
@@ -353,13 +400,7 @@ def _slash(agent: Agent, line: str) -> bool | PendingTurn:
     elif cmd == "/tools":
         console.print("\n".join(f"  - {n}" for n in agent.registry.names()))
     elif cmd == "/memory":
-        mem = Path(agent.config.memory_file)
-        if not mem.is_absolute():
-            mem = agent.workspace / mem
-        if mem.is_file():
-            console.print(Panel(Text(mem.read_text(encoding="utf-8")), title=str(mem)))
-        else:
-            console.print(f"[dim]No memory file at {mem}[/dim]")
+        _memory_command(agent, arg)
     elif cmd == "/undo":
         if arg in ("list", "ls", "show"):
             console.print(agent.checkpoint_report())

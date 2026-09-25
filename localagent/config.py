@@ -198,7 +198,10 @@ class Config:
     checkpoints: bool = True
     checkpoint_keep: int = 10        # how many recent turns stay undoable
     checkpoint_max_mb: int = 64      # skip snapshotting anything larger than this
-    max_steps: int = 25  # max tool-call iterations per user turn (main agent)
+    # Tool-call steps per turn before the main agent checks in ("keep going?"),
+    # scaled by effort. Not a wall: an interactive turn carries on when told to,
+    # and a turn nobody can be asked about stops here with a progress summary.
+    max_steps: int = 100
     subagent_max_steps: int = 15  # max tool-call iterations for a sub-agent
     max_subagent_depth: int = 2  # how deep sub-agents may spawn sub-agents
     max_parallel_agents: int = 4  # max sub-agents run concurrently by spawn_agents

@@ -88,7 +88,7 @@ class UsageClient:
         self.max_tokens_seen = []
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         self.max_tokens_seen.append(max_tokens)
         return SimpleNamespace(
             content="ok", tool_calls=None, reasoning_content=None, finish_reason=None,
@@ -175,7 +175,7 @@ class EmptyClient:
         self.calls = 0
 
     def chat(self, messages, tools=None, stream=False, on_text=None, reasoning=None,
-             max_tokens=None):
+             max_tokens=None, on_progress=None):
         self.calls += 1
         if self.then and self.calls > 1:
             return SimpleNamespace(content=self.then, tool_calls=None,

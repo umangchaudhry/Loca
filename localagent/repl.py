@@ -76,6 +76,7 @@ def build_session(agent, console, *, input=None, output=None):
         from prompt_toolkit.application.current import get_app
         from prompt_toolkit.completion import Completer, Completion
         from prompt_toolkit.formatted_text import HTML
+        from prompt_toolkit.formatted_text.html import html_escape
         from prompt_toolkit.history import FileHistory, InMemoryHistory
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.keys import Keys
@@ -183,7 +184,8 @@ def build_session(agent, console, *, input=None, output=None):
         mode = current_mode_label(agent)
         style = _MODE_STYLE.get(mode, "ansiwhite")
         if live_input_active():
-            state = f"<ansimagenta>{working_text()}</ansimagenta> · "
+            # Escaped: the label carries a model-chosen tool name, and this is HTML.
+            state = f"<ansimagenta>{html_escape(working_text())}</ansimagenta> · "
             hints = "enter queue · shift+tab cycle · esc interrupt · ctrl-c cancel"
         else:
             state = ""
@@ -199,10 +201,17 @@ def build_session(agent, console, *, input=None, output=None):
             width = get_app().output.get_size().columns
         except Exception:
             width = 80
+        # Always on screen, as in the web UI's rail: how full the context is
+        # decides when to /compact, and it was only visible by asking.
+        try:
+            pct = 100 * agent.context_chars() / max(1, agent.config.max_context_chars)
+            ctx = f" · ctx {pct:.0f}%"
+        except Exception:
+            ctx = ""
         return HTML(
             f"<ansibrightblack>{'─' * width}</ansibrightblack>\n"
-            f" {state}mode: <b><{style}>{mode}</{style}></b>"
-            f"<ansibrightblack> · {hints}</ansibrightblack>"
+            f" {state}mode: <b><{style}>{mode}</{style}></b>{ctx}"
+            f"<ansibrightblack> · {html_escape(hints)}</ansibrightblack>"
         )
 
     kb = KeyBindings()
@@ -615,28 +624,88 @@ TURN_PLACEHOLDER = "✻ working — type to queue, ctrl-s to send now"
 DOUBLE_TAP_SECONDS = 2.0
 
 
-# Live state of the running turn, rendered into the toolbar twice a second. Plain
-# attribute writes from the worker thread: the GIL makes them atomic, and a stale
-# read is worth less than a lock on the hot path.
-TURN = SimpleNamespace(started=0.0, phase="", tokens=0)
+# Live state of the running turn, rendered into the toolbar twice a second (and
+# into the web UI's status line). Plain attribute writes from the worker thread:
+# the GIL makes them atomic, and a stale read is worth less than a lock on the
+# hot path.
+#
+# ``phase`` is one of: "reading" (the server is processing new prompt tokens —
+# on a long context this is the longest silent stretch), "thinking", "writing"
+# (answer text), "calling" (a tool call's arguments are being generated), or
+# "running" (a tool is executing). ``prefill`` / ``tool`` / ``tool_chars`` detail
+# the reading and calling phases; ``gen_tps`` / ``prompt_tps`` are the server's
+# own measured speeds from the last request, when it reports them.
+TURN = SimpleNamespace(
+    started=0.0, phase="", tokens=0, prefill=None, tool="", tool_chars=0,
+    gen_tps=None, prompt_tps=None,
+)
 
 
 def turn_begin() -> None:
     TURN.started = time.monotonic()
-    TURN.phase = "thinking"
     TURN.tokens = 0
+    TURN.gen_tps = TURN.prompt_tps = None
+    turn_phase("thinking")
 
 
-def turn_phase(phase: str) -> None:
+def turn_phase(phase: str, tool: str = "") -> None:
     TURN.phase = phase
+    TURN.prefill = None
+    TURN.tool = tool
+    TURN.tool_chars = 0
 
 
 def turn_tokens(delta: int) -> None:
     TURN.tokens += max(0, delta)
 
 
+def turn_progress(event: dict) -> None:
+    """Fold one ``LLMClient`` progress event into the turn state."""
+    kind = event.get("kind")
+    if kind == "prefill":
+        done, total = int(event.get("done") or 0), int(event.get("total") or 0)
+        if total and done < total:
+            TURN.phase, TURN.prefill = "reading", (done, total)
+        elif TURN.phase == "reading":
+            turn_phase("thinking")  # prompt read; the first token is next
+    elif kind == "tool":
+        name = str(event.get("name") or "")
+        chars = int(event.get("chars") or 0)
+        if TURN.phase != "calling" or TURN.tool != name:
+            turn_phase("calling", tool=name)
+        TURN.tokens += max(0, (chars - TURN.tool_chars) // 4)
+        TURN.tool_chars = chars
+    elif kind == "timings":
+        if event.get("gen_tps") and (event.get("gen_tokens") or 0) >= 8:
+            TURN.gen_tps = float(event["gen_tps"])  # too few tokens → noise
+        if event.get("prompt_tps"):
+            TURN.prompt_tps = float(event["prompt_tps"])
+
+
+def _k(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def turn_label(turn=TURN) -> str:
+    """What the model is doing right now, in a few words ("reading 1.2k/2.6k
+    tok", "writing run_shell · 3.2k chars"). Shared by the CLI toolbar and the
+    web UI so both tell the same story."""
+    phase = turn.phase or "working"
+    tool = getattr(turn, "tool", "")
+    if phase == "reading":
+        prefill = getattr(turn, "prefill", None)
+        return f"reading {_k(prefill[0])}/{_k(prefill[1])} tok" if prefill else "reading"
+    if phase == "calling":
+        chars = getattr(turn, "tool_chars", 0)
+        name = tool or "tool call"
+        return f"writing {name} · {_k(chars)} chars" if chars else f"writing {name}"
+    if phase == "running":
+        return f"running {tool}" if tool else "running"
+    return phase
+
+
 def working_text(turn=TURN, now: float | None = None) -> str:
-    """"✻ thinking · 12s · 21 tok/s" — the answer to "is it alive?".
+    """"✻ thinking · 12s · 180 tok · 7 tok/s" — the answer to "is it alive?".
 
     Local models take tens of seconds per response, and the Rich spinner is
     unreachable while the live input area owns the screen, so without this the
@@ -644,10 +713,13 @@ def working_text(turn=TURN, now: float | None = None) -> str:
     if not turn.started:
         return "✻ working"
     elapsed = max(0.0, (now if now is not None else time.monotonic()) - turn.started)
-    parts = [f"✻ {turn.phase or 'working'}", f"{int(elapsed)}s"]
+    parts = [f"✻ {turn_label(turn)}", f"{int(elapsed)}s"]
     if turn.tokens:
         parts.append(f"{turn.tokens} tok")
-        parts.append(f"{turn.tokens / max(elapsed, 0.5):.0f} tok/s")
+        # The server's measured generation speed when known: tokens over the
+        # whole turn's wall time counts prefill and tool runs against it.
+        rate = getattr(turn, "gen_tps", None) or turn.tokens / max(elapsed, 0.5)
+        parts.append(f"{rate:.0f} tok/s")
     return " · ".join(parts)
 
 _TURN_DONE = "__loca_turn_done__"
