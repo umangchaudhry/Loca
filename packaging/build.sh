@@ -121,6 +121,7 @@ swiftc -O -target "arm64-apple-macos$MIN_MACOS" -o "$app/Contents/MacOS/Loca" "$
 sed -e "s/@BUNDLE_ID@/$BUNDLE_ID/" -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build_no/" \
     -e "s/@MIN_MACOS@/$MIN_MACOS/" "$here/app/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint -s "$app/Contents/Info.plist"
+cp "$root/LICENSE" "$res/LICENSE"  # AGPL-3.0: the license text ships with every binary copy
 for mod in loca:localagent loca-ui:webui; do
   sed "s/@MODULE@/${mod#*:}/" "$here/bin/launcher.sh" > "$res/bin/${mod%%:*}"
   chmod 755 "$res/bin/${mod%%:*}"

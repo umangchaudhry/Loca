@@ -249,4 +249,16 @@ caps bound latency and runaway turns. Raising them trades that margin for more a
 
 ## License
 
-MIT
+Copyright © 2026 Umang Chaudhry.
+
+Loca is free software: you can redistribute it and/or modify it under the terms of the
+[GNU Affero General Public License](LICENSE) as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version. It is distributed in the hope
+that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+If you modify Loca and let others use it over a network (for example, by hosting the web UI),
+the AGPL requires you to offer those users the source code of your modified version.
+
+Releases up to and including v0.2.0 were published under the MIT License, and copies obtained
+under those terms keep them.

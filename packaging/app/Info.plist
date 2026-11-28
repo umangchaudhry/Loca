@@ -14,7 +14,7 @@
   <key>LSMinimumSystemVersion</key><string>@MIN_MACOS@</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>MIT License</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Umang Chaudhry. Licensed under the GNU AGPL v3 or later.</string>
   <!-- The window shows the server on http://127.0.0.1; without this App
        Transport Security refuses the plain-http load. -->
   <key>NSAppTransportSecurity</key>
