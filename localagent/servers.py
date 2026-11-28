@@ -165,6 +165,14 @@ class LlamaServerManager:
             cmd += ["-fa", fa]
         if spec.mmproj:
             cmd += ["--mmproj", str(Path(spec.mmproj).expanduser())]
+        # Models whose attention takes llama.cpp's dense-bias path (Inkling 2) build
+        # a compute buffer of n_ctx x n_ubatch x n_head floats; a smaller micro-batch
+        # is what keeps it in memory (hardware.dense_bias_bytes_per_token).
+        from . import ggufmeta
+
+        ub = hardware.dense_bias_ubatch(ggufmeta.model_meta(gguf))
+        if ub:
+            cmd += ["-ub", str(ub)]
         cmd += list(self.config.llama_server_args) + list(spec.server_args or [])
         return cmd
 
@@ -181,6 +189,13 @@ class LlamaServerManager:
             list(self.config.llama_server_args) + list(spec.server_args or [])
         )
 
+    def _ubatch(self, spec: ModelSpec) -> int | None:
+        """A ``-ub`` the user passes for this server, which overrides Loca's own and
+        changes what a dense-bias model costs (hardware.ubatch_requested)."""
+        return hardware.ubatch_requested(
+            list(self.config.llama_server_args) + list(spec.server_args or [])
+        )
+
     def _cost_of(self, spec: ModelSpec, ctx: int) -> int:
         gguf = Path(spec.gguf).expanduser()
         try:
@@ -188,7 +203,7 @@ class LlamaServerManager:
         except OSError:
             model_bytes = 0
         bpt, _native = hardware.model_kv_profile(
-            gguf, self._effective_cache_type(), self._swa_full(spec)
+            gguf, self._effective_cache_type(), self._swa_full(spec), self._ubatch(spec)
         )
         return hardware.server_bytes(model_bytes, ctx or _DEFAULT_CTX, bpt)
 
@@ -303,7 +318,7 @@ class LlamaServerManager:
             return spec, cost
         gguf = Path(spec.gguf).expanduser()
         bpt, _native = hardware.model_kv_profile(
-            gguf, self._effective_cache_type(), self._swa_full(spec)
+            gguf, self._effective_cache_type(), self._swa_full(spec), self._ubatch(spec)
         )
         base_cost = self._cost_of(spec, 0) - _DEFAULT_CTX * bpt  # weights + buffers
         headroom = budget - self._used_bytes_locked(tier) - base_cost

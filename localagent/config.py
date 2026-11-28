@@ -305,7 +305,10 @@ def _coerce_models(raw: Any) -> dict[str, ModelSpec]:
 
 
 def _apply_auto_ctx(
-    models: dict[str, ModelSpec], kv_cache_type: str, swa_full: bool = False
+    models: dict[str, ModelSpec],
+    kv_cache_type: str,
+    swa_full: bool = False,
+    ubatch: int | None = None,
 ) -> None:
     """Give every managed (gguf) tier with no explicit ``ctx`` a real one.
 
@@ -323,7 +326,7 @@ def _apply_auto_ctx(
         path = Path(spec.gguf).expanduser()
         if not path.is_file():
             continue  # missing file fails later with a clearer error
-        bpt, native = model_kv_profile(path, kv_cache_type, swa_full)
+        bpt, native = model_kv_profile(path, kv_cache_type, swa_full, ubatch)
         spec.ctx = auto_ctx(path.stat().st_size, bytes_per_token=bpt, native_max=native)
 
 
@@ -367,7 +370,7 @@ def _apply_env(data: dict[str, Any]) -> dict[str, Any]:
 
 def load_config(extra: dict[str, Any] | None = None) -> Config:
     """Load configuration from all sources and return a validated Config."""
-    from .hardware import swa_full_requested
+    from .hardware import swa_full_requested, ubatch_requested
 
     data: dict[str, Any] = {}
     data.update(_load_toml(USER_CONFIG_PATH))
@@ -384,6 +387,7 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
             data["models"],
             data.get("kv_cache_type", "q8_0"),
             swa_full_requested(data.get("llama_server_args") or ()),
+            ubatch_requested(data.get("llama_server_args") or ()),
         )
 
     # Zero-config: if no tiers are explicitly defined, discover local GGUF files
@@ -394,6 +398,7 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
             data.get("models_dir") or "",
             data.get("kv_cache_type", "q8_0"),
             swa_full_requested(data.get("llama_server_args") or ()),
+            ubatch_requested(data.get("llama_server_args") or ()),
         )
         if discovered:
             data["models"] = discovered
@@ -417,7 +422,11 @@ def load_config(extra: dict[str, Any] | None = None) -> Config:
 
 
 def _spec_from_local(
-    lm, kv_cache_type: str = "q8_0", reserve_bytes: int = 0, swa_full: bool = False
+    lm,
+    kv_cache_type: str = "q8_0",
+    reserve_bytes: int = 0,
+    swa_full: bool = False,
+    ubatch: int | None = None,
 ) -> ModelSpec:
     """Build a managed-llama-server ModelSpec from a discovered local model, with a
     context window auto-sized to fit this machine's memory. The KV-cache type matters:
@@ -426,7 +435,7 @@ def _spec_from_local(
     window and its real KV geometry prices it (else conservative heuristics)."""
     from .hardware import auto_ctx, model_kv_profile
 
-    bpt, native = model_kv_profile(lm.path, kv_cache_type, swa_full)
+    bpt, native = model_kv_profile(lm.path, kv_cache_type, swa_full, ubatch)
     prof = lm.profile()
     return ModelSpec(
         gguf=str(lm.path),
@@ -465,7 +474,10 @@ def _pinned_tiers(found: list) -> dict:
 
 
 def _autodiscover_models(
-    models_dir: str, kv_cache_type: str = "q8_0", swa_full: bool = False
+    models_dir: str,
+    kv_cache_type: str = "q8_0",
+    swa_full: bool = False,
+    ubatch: int | None = None,
 ) -> dict[str, ModelSpec]:
     """Turn GGUFs in the models directory into tiers (empty dict if none found).
 
@@ -484,7 +496,7 @@ def _autodiscover_models(
     small = pinned.get("small") or found[0]
     large = pinned.get("large") or found[-1]
     if len(found) == 1 or small is large:
-        return {"default": _spec_from_local(small, kv_cache_type, swa_full=swa_full)}
+        return {"default": _spec_from_local(small, kv_cache_type, swa_full=swa_full, ubatch=ubatch)}
     # Prefer sizing both tiers so they can be resident TOGETHER: the small tier serves
     # auto-routing, low-effort turns and compaction summaries, and a tier sized as if
     # it owned the machine forces the other to be evicted every time it is needed.
@@ -493,10 +505,10 @@ def _autodiscover_models(
     # much worse trade. So take it only when both tiers keep a usable context.
     joint = {
         "small": _spec_from_local(
-            small, kv_cache_type, large.size + _CO_RESIDENT_CACHE_RESERVE, swa_full
+            small, kv_cache_type, large.size + _CO_RESIDENT_CACHE_RESERVE, swa_full, ubatch
         ),
         "large": _spec_from_local(
-            large, kv_cache_type, small.size + _CO_RESIDENT_CACHE_RESERVE, swa_full
+            large, kv_cache_type, small.size + _CO_RESIDENT_CACHE_RESERVE, swa_full, ubatch
         ),
     }
     if all(spec.ctx >= _CO_RESIDENT_MIN_CTX for spec in joint.values()):
@@ -505,6 +517,6 @@ def _autodiscover_models(
     # (servers.start) evicts an idle tier or shrinks the incoming one when both are
     # actually wanted at once.
     return {
-        "small": _spec_from_local(small, kv_cache_type, swa_full=swa_full),
-        "large": _spec_from_local(large, kv_cache_type, swa_full=swa_full),
+        "small": _spec_from_local(small, kv_cache_type, swa_full=swa_full, ubatch=ubatch),
+        "large": _spec_from_local(large, kv_cache_type, swa_full=swa_full, ubatch=ubatch),
     }

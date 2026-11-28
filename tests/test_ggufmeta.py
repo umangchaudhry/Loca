@@ -288,6 +288,43 @@ def test_looped_model_prices_a_cache_slot_per_pass():
     assert len(cache_slot_layers(dict(_INKLING_2_MINI, loop_end=30), 24)) == 24
 
 
+def test_dense_bias_attention_is_priced_per_context_token():
+    from localagent.hardware import dense_bias_bytes_per_token
+
+    inkling = dict(_INKLING_2_MINI, head_count=[24] * 24)
+    # measured on b12822 (Metal, IQ4_NL, -ub 128): ~26,600 B/token of compute
+    # buffer on top of the KV cache; priced at 2.25 x ubatch x heads x 4 bytes
+    assert dense_bias_bytes_per_token(inkling) == 27_648
+    assert dense_bias_bytes_per_token(inkling, ubatch=512) == 110_592
+    assert dense_bias_bytes_per_token(_GPT_OSS_20B) == 0  # flash attention covers it
+
+
+def test_inkling_auto_ctx_fits_a_48gb_mac(tmp_path, monkeypatch):
+    # The Q8_0 tier was sized to 286,720 tokens (~60 GiB resident on a 48 GB Mac),
+    # which froze the machine. With the dense-bias cost priced, it lands near 110k:
+    # measured 30.9 GiB resident at 110,592 tokens.
+    from localagent import hardware
+
+    monkeypatch.setattr(ggufmeta, "model_meta", lambda p: dict(
+        _INKLING_2_MINI, head_count=[24] * 24, context_length=1_048_576))
+    bpt, native = hardware.model_kv_profile(tmp_path / "x.gguf", "q8_0")
+    assert bpt == 17_408 + 27_648 and native == 1_048_576
+    ctx = hardware.auto_ctx(27_820_099_264, total_ram=48 * 1024**3,
+                            bytes_per_token=bpt, native_max=native)
+    assert 100_000 <= ctx <= 120_000
+
+
+def test_ubatch_requested_reads_the_last_flag(monkeypatch):
+    from localagent.hardware import ubatch_requested
+
+    monkeypatch.delenv("LLAMA_ARG_UBATCH", raising=False)
+    assert ubatch_requested(["-ub", "256", "--ubatch-size=64"]) == 64
+    assert ubatch_requested(["-ub"]) is None
+    assert ubatch_requested(None) is None
+    monkeypatch.setenv("LLAMA_ARG_UBATCH", "32")
+    assert ubatch_requested([]) == 32
+
+
 def test_model_meta_reads_the_loop_keys(tmp_path):
     entries = [
         _kv("general.architecture", _STR, _s("inkling2_loop")),

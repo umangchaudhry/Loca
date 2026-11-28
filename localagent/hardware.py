@@ -17,6 +17,17 @@ _KV_PER_TOKEN = 140_000
 _GPU_FRACTION = 0.70  # macOS lets the GPU use ~75% of unified memory; leave a margin
 _COMPUTE_BUFFERS = 3 * _GB
 _NATIVE_MAX = 131_072  # cap (most modern models do ≥128k; headroom usually binds first)
+
+# Architectures whose attention carries a dense relative-position bias (``kq_b``).
+# llama.cpp b12822 has an indexed-bias flash-attention path for them, but no
+# backend implements it yet (ggml-org/llama.cpp#33053), so it falls back to
+# materializing the bias over the whole context — a compute buffer that grows
+# with n_ctx x n_ubatch (see :func:`dense_bias_bytes_per_token`). Loca runs these
+# with a smaller micro-batch, the lever the Inkling community guides recommend:
+# it cuts that buffer 4x for a modest prompt-processing slowdown.
+_DENSE_BIAS_ARCHS = {"inkling2", "inkling2_loop"}
+_DENSE_BIAS_UBATCH = 128
+_DENSE_BIAS_FACTOR = 2.25
 _MIN_CTX = 8192
 
 # KV-cache cost per token scales with the cache element type. Quantizing the cache
@@ -239,11 +250,66 @@ def kv_bytes_per_token_from_meta(
     return int(elems * per_elem)
 
 
+def ubatch_requested(args=None) -> int | None:
+    """The ``-ub`` / ``--ubatch-size`` the user passes through ``llama_server_args``
+    / a tier's ``server_args`` (the last one wins, as in llama.cpp), else None."""
+    found = None
+    items = [str(a) for a in (args or ())]
+    for i, text in enumerate(items):
+        value = None
+        if text in ("-ub", "--ubatch-size") and i + 1 < len(items):
+            value = items[i + 1]
+        elif text.startswith("--ubatch-size="):
+            value = text.split("=", 1)[1]
+        if value is not None:
+            try:
+                found = int(value)
+            except ValueError:
+                pass
+    if found is None:
+        env = os.environ.get("LLAMA_ARG_UBATCH", "").strip()
+        if env.isdigit():
+            found = int(env)
+    return found if found and found > 0 else None
+
+
+def dense_bias_ubatch(meta: dict) -> int | None:
+    """The ``-ub`` Loca runs this model with, when its attention takes llama.cpp's
+    dense-bias path (see :data:`_DENSE_BIAS_ARCHS`); None for every other model."""
+    return _DENSE_BIAS_UBATCH if meta.get("architecture") in _DENSE_BIAS_ARCHS else None
+
+
+def dense_bias_bytes_per_token(meta: dict, ubatch: int | None = None) -> int:
+    """Compute-buffer bytes per context token for a dense-bias attention model; 0
+    for everything else (whose compute buffers stay within _COMPUTE_BUFFERS).
+
+    The bias is materialized as an f32 [n_kv, n_ubatch, n_head] tensor, added to
+    the mask and cast for flash attention; on a full-attention layer n_kv is the
+    whole context. b12822 asked Metal for 2.11 x n_ctx x n_ubatch x n_head x 4
+    bytes for Inkling 2 Mini (90,370,701,472 at 872,448 x 512 x 24), so this
+    prices it at 2.25x for a margin.
+    """
+    if meta.get("architecture") not in _DENSE_BIAS_ARCHS:
+        return 0
+    heads = meta.get("head_count")
+    if isinstance(heads, list):
+        heads = max((h for h in heads if isinstance(h, int)), default=None)
+    if not isinstance(heads, int) or heads <= 0:
+        heads = 64  # unknown geometry: price high, the safe direction
+    ub = ubatch if ubatch and ubatch > 0 else _DENSE_BIAS_UBATCH
+    return int(_DENSE_BIAS_FACTOR * ub * heads * 4)
+
+
 def model_kv_profile(
-    gguf_path, cache_type: str | None, swa_full: bool = False
+    gguf_path, cache_type: str | None, swa_full: bool = False, ubatch: int | None = None
 ) -> tuple[int, int]:
     """(bytes_per_token, native_max_ctx) for a model file, from its GGUF header
     when readable, else the conservative heuristics. Never raises.
+
+    bytes_per_token is everything that grows with the context: the KV cache, plus
+    the dense attention bias for models that cannot use flash attention
+    (:func:`dense_bias_bytes_per_token`, priced at ``ubatch`` — the user's
+    ``-ub`` from :func:`ubatch_requested`, else the one Loca passes).
 
     ``swa_full`` prices sliding-window layers at the full context, as llama.cpp
     does under ``--swa-full`` (:func:`swa_full_requested`)."""
@@ -256,6 +322,7 @@ def model_kv_profile(
     bpt = kv_bytes_per_token_from_meta(meta, cache_type, swa_full) or kv_bytes_per_token(
         cache_type
     )
+    bpt += dense_bias_bytes_per_token(meta, ubatch)
     native = meta.get("context_length")
     if not isinstance(native, int) or native <= 0:
         native = _NATIVE_MAX

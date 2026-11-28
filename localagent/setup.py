@@ -87,9 +87,10 @@ def write_config(models_dir, ram_gb: int) -> Path:
     _cfg = Config()
     kv_cache_type = _cfg.kv_cache_type
     swa_full = hardware.swa_full_requested(_cfg.llama_server_args)
+    ubatch = hardware.ubatch_requested(_cfg.llama_server_args)
 
     def _ctx_for(lm) -> int:
-        bpt, native = hardware.model_kv_profile(lm.path, kv_cache_type, swa_full)
+        bpt, native = hardware.model_kv_profile(lm.path, kv_cache_type, swa_full, ubatch)
         return hardware.auto_ctx(lm.size, bytes_per_token=bpt, native_max=native)
 
     default_model = dict(tiers).get(default_tier, tiers[-1][1])

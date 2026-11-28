@@ -542,3 +542,22 @@ def test_arbiter_never_evicts_a_server_it_does_not_own(tmp_path, monkeypatch):
 
     assert mgr._servers["large"] is foreign and foreign.proc.poll() is None
     assert "vision" not in mgr._servers
+
+
+def test_build_command_small_ubatch_for_dense_bias_models(tmp_path, monkeypatch):
+    # Inkling 2's relative-position bias keeps llama.cpp off flash attention, so its
+    # compute buffer grows with n_ctx x n_ubatch: Loca passes a small -ub for it.
+    from localagent import ggufmeta
+
+    monkeypatch.setattr(ggufmeta, "model_meta", lambda p: {"architecture": "inkling2_loop"})
+    cmd = _mgr(Config()).build_command(ModelSpec(gguf=str(tmp_path / "m.gguf")), 9999)
+    assert cmd[cmd.index("-ub") + 1] == "128"
+    # ...placed before user args, so a user's own -ub still wins (llama.cpp takes the last)
+    cmd = _mgr(Config(llama_server_args=["-ub", "256"])).build_command(
+        ModelSpec(gguf=str(tmp_path / "m.gguf")), 9999
+    )
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-ub"] == ["128", "256"]
+
+    monkeypatch.setattr(ggufmeta, "model_meta", lambda p: {"architecture": "qwen35moe"})
+    cmd = _mgr(Config()).build_command(ModelSpec(gguf=str(tmp_path / "m.gguf")), 9999)
+    assert "-ub" not in cmd

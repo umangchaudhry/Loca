@@ -169,6 +169,17 @@ Residual caveats on work already shipped:
     makes llama.cpp allocate those windowed layers at full context after all, roughly doubling
     a gpt-oss model's cost. `hardware.swa_full_requested` detects it and every sizing path
     passes the result through, because this is the one direction that could over-commit memory.
+  - **Looped models** (Inkling 2, `inkling2_loop`) give every extra pass over layers
+    `[loop.start, loop.end)` its own cache slots (`hardware.cache_slot_layers`), and declare
+    their sliding layers as a per-layer bool array. Inkling 2 Mini: 8 full slots of 48.
+  - **Dense attention bias** (Inkling 2, `_DENSE_BIAS_ARCHS`): the relative-position bias
+    keeps llama.cpp off flash attention (b12822 has the indexed-bias path but no backend
+    implements it, ggml-org/llama.cpp#33053), so the compute buffer grows by about
+    2.2 × `n_ubatch` × `n_head` × 4 bytes per context token. Loca passes `-ub 128` for these
+    models and adds that cost to bytes-per-token (`hardware.dense_bias_bytes_per_token`,
+    honoring a user `-ub` via `ubatch_requested`). Unpriced, Inkling 2 Mini Q8_0 was sized
+    to 287k tokens (~60 GiB) on a 48 GB Mac and froze it; priced, 110k tokens measures 30.9 GiB.
+    Drop the arch from the set once Metal implements the indexed-bias path.
 
   The fixed per-sequence recurrent/SWA state rides inside the 3 GB compute-buffer margin.
   Unreadable headers fall back to the flat `kv_bytes_per_token` heuristic. The default

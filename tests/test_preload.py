@@ -121,7 +121,7 @@ def test_preload_prices_servers_the_way_the_arbiter_does(make_agent, tmp_path, m
     # heuristic (75,000 B/token) would have priced them at ~21GB together.
     seen_cache_types = []
 
-    def fake_profile(gguf, cache, swa_full=False):
+    def fake_profile(gguf, cache, swa_full=False, ubatch=None):
         seen_cache_types.append(cache)
         return (1_000, 131_072)
 
