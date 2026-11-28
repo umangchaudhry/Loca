@@ -258,6 +258,49 @@ def test_explicit_sliding_window_pattern_beats_the_arch_table():
     assert kv_bytes_per_token_from_meta(meta, "f16") == 4 * 8 * 128 * 2
 
 
+_INKLING_2_MINI = {  # real header values from Inkling-2-Mini-Q8_0.gguf
+    "architecture": "inkling2_loop", "block_count": 24, "head_count_kv": [8] * 24,
+    "key_length": 128, "value_length": 128, "sliding_window": 1024,
+    "sliding_window_pattern": [i % 6 != 5 for i in range(24)],  # True = sliding
+    "loop_start": 6, "loop_end": 18, "loop_count": 3,
+}
+
+
+def test_per_layer_sliding_window_array_marks_the_sliding_layers():
+    from localagent.hardware import attention_layer_mask
+
+    mask = attention_layer_mask(_INKLING_2_MINI)
+    assert [i for i, m in enumerate(mask) if m] == [5, 11, 17, 23]
+    # an array of the wrong length is not trusted: every layer stays priced
+    bad = dict(_INKLING_2_MINI, sliding_window_pattern=[True] * 23)
+    assert sum(attention_layer_mask(bad)) == 24
+
+
+def test_looped_model_prices_a_cache_slot_per_pass():
+    from localagent.hardware import cache_slot_layers
+
+    # llama.cpp: n_slot = 24 + (3 - 1) * (18 - 6) = 48; full layers 11 and 17
+    # sit inside the loop and get two extra slots each -> 8 full slots, not 4.
+    assert len(cache_slot_layers(_INKLING_2_MINI, 24)) == 48
+    assert kv_bytes_per_token_from_meta(_INKLING_2_MINI, "f16") == 8 * 8 * 256 * 2
+    assert kv_bytes_per_token_from_meta(_INKLING_2_MINI, "q8_0") == 17_408
+    # a loop header llama.cpp would reject is ignored rather than trusted
+    assert len(cache_slot_layers(dict(_INKLING_2_MINI, loop_end=30), 24)) == 24
+
+
+def test_model_meta_reads_the_loop_keys(tmp_path):
+    entries = [
+        _kv("general.architecture", _STR, _s("inkling2_loop")),
+        _kv("inkling2_loop.block_count", _U32, _u32(24)),
+        _kv("inkling2_loop.loop.start", _U32, _u32(6)),
+        _kv("inkling2_loop.loop.end", _U32, _u32(18)),
+        _kv("inkling2_loop.loop.count", _U32, _u32(3)),
+    ]
+    _gguf(tmp_path / "m.gguf", entries)
+    meta = ggufmeta.model_meta(tmp_path / "m.gguf")
+    assert (meta["loop_start"], meta["loop_end"], meta["loop_count"]) == (6, 18, 3)
+
+
 def test_attention_interval_respects_per_layer_head_counts():
     meta = {
         "block_count": 4, "head_count_kv": [8, 4, 8, 2],

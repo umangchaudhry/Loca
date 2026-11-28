@@ -57,8 +57,8 @@ _KV_ELEMENT_BYTES = {
 
 # Sliding-window layer layout by architecture, for headers that carry
 # ``attention.sliding_window`` but no ``sliding_window_pattern``. These are the
-# ``swa_period`` defaults in llama.cpp b9770's ``src/models/<arch>.cpp``, applied
-# through ``hparams.set_swa_pattern(n)`` (``src/llama-hparams.cpp``): layer ``il``
+# ``load_swa_pattern(ml, n)`` defaults in llama.cpp b12822's ``src/models/<arch>.cpp``,
+# applied through ``hparams.set_swa_pattern(n)`` (``src/llama-hparams.cpp``): layer ``il``
 # is a sliding-window layer unless ``(il + 1) % n == 0``, so ``block_count // n``
 # layers cache the full context. Architectures not listed here are priced at
 # full length on every layer — an overestimate, which is the safe direction.
@@ -111,7 +111,7 @@ def swa_full_requested(args=None) -> bool:
 def attention_layer_mask(meta: dict, swa_full: bool = False) -> list[bool] | None:
     """Which layers hold a KV cache that grows with the context: True per layer.
 
-    Three layouts shrink it, all mirroring llama.cpp b9770.
+    Three layouts shrink it, all mirroring llama.cpp b12822.
 
     **Hybrid recurrent models** (Qwen3.5/3.6, Qwen3-Next) either list their
     recurrent layers outright (``attention.recurrent_layers``, one flag per
@@ -152,7 +152,14 @@ def attention_layer_mask(meta: dict, swa_full: bool = False) -> list[bool] | Non
     window = meta.get("sliding_window")
     if not swa_full and isinstance(window, int) and window > 0:
         pattern = meta.get("sliding_window_pattern")
-        if not isinstance(pattern, int) or pattern <= 0:
+        if isinstance(pattern, list):
+            # Per-layer form (llama.cpp's get_key_or_arr into swa_layers): True
+            # marks a sliding-window layer. A length mismatch is untrustworthy,
+            # so fall through to pricing every layer in full.
+            if len(pattern) == blocks:
+                mask = [m and not bool(s) for m, s in zip(mask, pattern)]
+            pattern = 0
+        elif not isinstance(pattern, int) or pattern <= 0:
             pattern = _SWA_PATTERN_BY_ARCH.get(arch, 0)
         if pattern > 1:
             if arch in _SWA_DENSE_FIRST:
@@ -164,6 +171,23 @@ def attention_layer_mask(meta: dict, swa_full: bool = False) -> list[bool] | Non
     if isinstance(cap, int) and cap > 0:
         mask = [m and i < cap for i, m in enumerate(mask)]
     return mask
+
+
+def cache_slot_layers(meta: dict, blocks: int) -> list[int]:
+    """The physical layer behind each KV-cache slot, in visit order.
+
+    One slot per layer, except for looped models (``inkling2_loop``): they run
+    layers ``[loop_start, loop_end)`` ``loop_count`` times, and llama.cpp gives
+    every extra pass its own cache slots that share the physical weights
+    (``src/models/inkling2-loop.cpp``: ``n_slot = n_phys + (n_passes - 1) *
+    (core_end - core_start)``). Pricing only the physical layers would
+    UNDER-count the cache. A loop header llama.cpp would reject is ignored.
+    """
+    slots = list(range(blocks))
+    start, end, count = (meta.get(k) for k in ("loop_start", "loop_end", "loop_count"))
+    if all(isinstance(v, int) for v in (start, end, count)) and 0 < start < end <= blocks:
+        slots += list(range(start, end)) * max(count - 1, 0)
+    return slots
 
 
 def kv_bytes_per_token_from_meta(
@@ -206,7 +230,9 @@ def kv_bytes_per_token_from_meta(
         per_layer = [heads] * blocks
     else:
         return None
-    elems = sum(h * (klen + vlen) for h, keep in zip(per_layer, mask) if keep)
+    elems = sum(
+        per_layer[p] * (klen + vlen) for p in cache_slot_layers(meta, blocks) if mask[p]
+    )
     if elems <= 0:
         return None  # a header claiming no attention layers at all is not trustworthy
     per_elem = _KV_ELEMENT_BYTES.get((cache_type or "f16").lower(), 2.0)

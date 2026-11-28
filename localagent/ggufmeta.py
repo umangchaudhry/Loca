@@ -154,8 +154,12 @@ def model_meta(path: str | Path) -> dict[str, Any]:
     ``head_count_kv``, ``key_length``, ``value_length``, and the attention
     layout: ``full_attention_interval`` or an explicit per-layer
     ``recurrent_layers`` array (hybrid recurrent/attention models),
-    ``sliding_window`` / ``sliding_window_pattern``, and ``has_recurrent_layers``
-    (True when the header carries any ``<arch>.ssm.*`` key). Key names follow
+    ``sliding_window`` / ``sliding_window_pattern`` (an int period, or a
+    per-layer bool array where True marks a sliding-window layer),
+    ``loop_start`` / ``loop_end`` / ``loop_count`` (looped models such as
+    ``inkling2_loop``, which re-run layers ``[start, end)`` ``count`` times), and
+    ``has_recurrent_layers`` (True when the header carries any ``<arch>.ssm.*``
+    key). Key names follow
     llama.cpp's ``llama-arch.cpp`` (``%s.full_attention_interval``,
     ``%s.attention.recurrent_layers``, ``%s.attention.sliding_window[_pattern]``).
     """
@@ -176,6 +180,9 @@ def model_meta(path: str | Path) -> dict[str, Any]:
         "recurrent_layers": "attention.recurrent_layers",
         "sliding_window": "attention.sliding_window",
         "sliding_window_pattern": "attention.sliding_window_pattern",
+        "loop_start": "loop.start",
+        "loop_end": "loop.end",
+        "loop_count": "loop.count",
     }
     for name, suffix in fields.items():
         val = md.get(f"{arch}.{suffix}")

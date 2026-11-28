@@ -152,7 +152,7 @@ Residual caveats on work already shipped:
 - **Streaming + leaked tool calls** show raw markup briefly before recovery (cosmetic).
 - **`auto_ctx`** prices the KV cache from the GGUF header's real geometry
   (`hardware.kv_bytes_per_token_from_meta`), counting only the layers that hold a cache which
-  grows with the context (`hardware.attention_layer_mask`, mirroring llama.cpp b9770):
+  grows with the context (`hardware.attention_layer_mask`, mirroring llama.cpp b12822):
   - **Hybrid recurrent models** (Qwen3.5/3.6, Qwen3-Next) list their recurrent layers in
     `attention.recurrent_layers` or declare `full_attention_interval` — layer `i` is
     attention only when `(i+1) % interval == 0`. Qwen3.6-35B therefore caches on 10 of its
