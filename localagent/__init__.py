@@ -7,4 +7,4 @@ agentic capabilities: shell/CLI execution, file editing, web access, on-demand
 skills, sub-agents, and persistent project memory.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"

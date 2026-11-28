@@ -1,6 +1,6 @@
 [project]
 name = "loca"
-version = "0.3.0"
+version = "0.3.1"
 description = "Loca - a local, open-source agentic coding CLI that runs open models on your own machine via llama.cpp (or any OpenAI-compatible endpoint)."
 readme = "README.md"
 requires-python = ">=3.10"
